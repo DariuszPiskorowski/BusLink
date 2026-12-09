@@ -1,0 +1,93 @@
+name: build-windows
+
+# Builds the Windows desktop app with a pinned, hash-checked toolchain on native runners:
+#   x64   onedir  -> BusLink-Windows-x64.zip      (windows-2025)
+#   ARM64 onedir  -> BusLink-Windows-ARM64.zip    (windows-11-arm)
+#   x64   onefile -> BusLink-Portable-x64.exe     (windows-2025)
+# and verifies interpreter/bootloader/PE architecture, bundled files and a real GUI start.
+#
+# POLICY: the binaries are NOT uploaded (not as Actions artifacts, not to releases) until
+# LGPL-compliant bundles have been approved (docs/ci.md, "Windows binaries policy").
+# Only validation metadata (hashes, PE machines, file manifests) leaves the runner, and
+# tools/ci/check_upload_policy.py enforces that before the upload step.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build (defaults to the triggering commit)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    name: ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, arch: x64, form: onedir, artifact: BusLink-Windows-x64.zip, dir: BusLink-x64 }
+          - { os: windows-11-arm, arch: arm64, form: onedir, artifact: BusLink-Windows-ARM64.zip, dir: BusLink-arm64 }
+          - { os: windows-2025, arch: x64, form: onefile, artifact: BusLink-Portable-x64.exe, dir: "" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          architecture: ${{ matrix.arch }}
+      - name: Check that Python runs natively on ${{ matrix.arch }}
+        run: python tools/ci/check_python_arch.py --expect ${{ matrix.arch }}
+      - name: Install pinned build environment (hash-checked wheels only)
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          -r packaging/windows/requirements-build.txt
+      - name: Install BusLink from source (no further dependencies)
+        run: python -m pip install --no-deps --no-build-isolation ./host
+      - name: PyInstaller bootloader is native
+        run: python tools/ci/check_bootloader.py --expect ${{ matrix.arch }}
+      - name: GUI smoke test from the installed package (offscreen)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tools/ci/gui_smoke.py
+      - name: Build ${{ matrix.artifact }}
+        run: python tools/ci/build_windows.py --arch ${{ matrix.arch }} --${{ matrix.form }}
+      - name: Verify onedir bundle (PE machines, files, GUI start) and hash the ZIP
+        if: matrix.form == 'onedir'
+        run: >-
+          python tools/ci/verify_windows_bundle.py --machine ${{ matrix.arch }}
+          --onedir dist/${{ matrix.dir }} --artifact dist/${{ matrix.artifact }}
+          --smoke --json out/meta/${{ matrix.artifact }}.json
+      - name: Verify onefile executable (PE machines, embedded files, GUI start) and hash it
+        if: matrix.form == 'onefile'
+        run: >-
+          python tools/ci/verify_windows_bundle.py --machine ${{ matrix.arch }}
+          --onefile dist/${{ matrix.artifact }} --artifact dist/${{ matrix.artifact }}
+          --smoke --json out/meta/${{ matrix.artifact }}.json
+      - name: Record build environment
+        run: |
+          python -m pip freeze --all | Out-File -Encoding utf8 out/meta/${{ matrix.artifact }}.pip-freeze.txt
+          git rev-parse HEAD | Out-File -Encoding utf8 out/meta/${{ matrix.artifact }}.commit.txt
+          Get-FileHash -Algorithm SHA256 dist/${{ matrix.artifact }} | Format-List | Out-File -Encoding utf8 out/meta/${{ matrix.artifact }}.sha256.txt
+          Get-Content out/meta/${{ matrix.artifact }}.sha256.txt
+      - name: Upload policy guard (metadata only, no binaries)
+        run: python tools/ci/check_upload_policy.py out/meta
+      - name: Upload validation metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-validation-${{ matrix.arch }}-${{ matrix.form }}
+          path: out/meta
+          retention-days: 14
+          if-no-files-found: error

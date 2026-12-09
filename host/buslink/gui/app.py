@@ -1,0 +1,356 @@
+"""BusLink main window."""
+from __future__ import annotations
+
+import argparse
+import collections
+import sys
+import time
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QHeaderView,
+                               QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabWidget,
+                               QTableView, QToolBar, QVBoxLayout, QWidget)
+
+from .. import __version__
+from .. import protocol as p
+from ..device import Device, DeviceError
+from ..logfile import open_writer
+from ..transport import SIM_URL, list_ports
+from .lin import LinPanel
+from .theme import ACCENT, apply_theme, mono_font
+from .trace import TraceModel
+from .transmit import SenderThread, TransmitPanel
+
+MODES = (("Normal", p.CanMode.NORMAL), ("Listen only", p.CanMode.LISTEN_ONLY),
+         ("Loopback", p.CanMode.LOOPBACK), ("Silent loopback", p.CanMode.SILENT_LOOPBACK))
+STATE_COLORS = {p.CanState.ERROR_ACTIVE: "#2ea043", p.CanState.ERROR_WARNING: "#d29922",
+                p.CanState.ERROR_PASSIVE: "#db6d28", p.CanState.BUS_OFF: "#f85149"}
+
+
+def _fmt_bitrate(b: int) -> str:
+    return f"{b / 1e6:g} Mbit/s" if b >= 1_000_000 else f"{b / 1000:g} kbit/s"
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"BusLink {__version__}")
+        self.resize(1200, 760)
+        self.device: Device | None = None
+        self._inbox: collections.deque = collections.deque()
+        self._log_fh = None
+        self._log_writer = None
+        self._rx_total = self._tx_total = 0
+        self._rate_window: collections.deque = collections.deque()
+
+        self._build_toolbar()
+        self._build_central()
+        self._build_statusbar()
+
+        self.sender = SenderThread(self)
+        self.sender.error.connect(self.show_problem)
+        self.sender.start()
+
+        self._ui_timer = QTimer(self)
+        self._ui_timer.setInterval(40)
+        self._ui_timer.timeout.connect(self._drain)
+        self._ui_timer.start()
+        self.refresh_ports()
+        self._set_connected(False)
+
+    # ------------------------------------------------------------ layout
+
+    def _build_toolbar(self) -> None:
+        tb = QToolBar("Connection")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        self.port = QComboBox()
+        self.port.setMinimumWidth(230)
+        self.port.setEditable(True)
+        refresh = QPushButton("↻")
+        refresh.setToolTip("Refresh port list")
+        refresh.clicked.connect(self.refresh_ports)
+        self.bitrate = QComboBox()
+        for b in p.CAN_BITRATES:
+            self.bitrate.addItem(_fmt_bitrate(b), b)
+        self.bitrate.setCurrentIndex(p.CAN_BITRATES.index(500_000))
+        self.mode = QComboBox()
+        for name, mode in MODES:
+            self.mode.addItem(name, mode)
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setObjectName("connect")
+        self.connect_btn.setCheckable(True)
+        self.connect_btn.toggled.connect(self._toggle_connection)
+
+        for label, w in (("Port", self.port), (None, refresh), ("Bit rate", self.bitrate),
+                         ("Mode", self.mode), (None, self.connect_btn)):
+            if label:
+                tb.addWidget(QLabel(label))
+            tb.addWidget(w)
+        tb.addSeparator()
+
+        self.fixed_btn = QPushButton("Fixed view")
+        self.fixed_btn.setCheckable(True)
+        self.fixed_btn.setToolTip("One row per ID with count and cycle time")
+        self.fixed_btn.toggled.connect(lambda on: self.trace.set_fixed(on))
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setCheckable(True)
+        clear = QPushButton("Clear")
+        clear.clicked.connect(lambda: self.trace.clear())
+        self.log_btn = QPushButton("Record…")
+        self.log_btn.setCheckable(True)
+        self.log_btn.toggled.connect(self._toggle_log)
+        for w in (self.fixed_btn, self.pause_btn, clear, self.log_btn):
+            tb.addWidget(w)
+
+        quit_action = QAction("Quit", self)
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_action.triggered.connect(self.close)
+        self.addAction(quit_action)
+
+    def _build_central(self) -> None:
+        self.trace = TraceModel()
+        self.trace_view = QTableView()
+        self.trace_view.setModel(self.trace)
+        self.trace_view.setFont(mono_font())
+        self.trace_view.verticalHeader().setVisible(False)
+        self.trace_view.verticalHeader().setDefaultSectionSize(22)
+        self.trace_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.trace_view.setAlternatingRowColors(True)
+        self.trace_view.horizontalHeader().setStretchLastSection(True)
+        self.trace.modelReset.connect(self._size_columns)
+        self._size_columns()
+
+        self.transmit = TransmitPanel()
+        self.transmit.send_frame.connect(self._submit_frame)
+        self.transmit.problem.connect(self.show_problem)
+        self.transmit.add_row("7DF", "02 01 0C 00 00 00 00 00", 500)
+        self.transmit.add_row("18DAF110", "02 10 03 00 00 00 00 00", 1000, extended=True)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.trace_view)
+        split.addWidget(self.transmit)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+
+        self.lin = LinPanel()
+        self.lin.problem.connect(self.show_problem)
+
+        tabs = QTabWidget()
+        tabs.addTab(split, "CAN")
+        tabs.addTab(self.lin, "LIN")
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(6, 0, 6, 0)
+        layout.addWidget(tabs)
+        self.setCentralWidget(container)
+
+    def _size_columns(self) -> None:
+        hdr = self.trace_view.horizontalHeader()
+        widths = (110, 40, 90, 40, 260, 70, 80)
+        for col in range(self.trace.columnCount()):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.trace_view.setColumnWidth(col, widths[col])
+        hdr.setStretchLastSection(not self.trace.fixed)
+
+    def _build_statusbar(self) -> None:
+        sb = self.statusBar()
+        self.st_device = QLabel("Not connected")
+        self.st_state = QLabel("")
+        self.st_rate = QLabel("")
+        self.st_counts = QLabel("")
+        self.st_problem = QLabel("")
+        self.st_problem.setStyleSheet("color: #f85149;")
+        for w in (self.st_device, self.st_state, self.st_rate, self.st_counts):
+            sb.addWidget(w)
+        sb.addPermanentWidget(self.st_problem)
+
+    # ------------------------------------------------------------ connection
+
+    def refresh_ports(self) -> None:
+        current = self.port.currentData() or self.port.currentText()
+        self.port.clear()
+        self.port.addItem("Simulator (sim://)", SIM_URL)
+        preferred = 0
+        for info in list_ports():
+            label = f"{info.device} — {info.description}"
+            if info.likely_ours:
+                label += "  ★"
+                preferred = preferred or self.port.count()
+            self.port.addItem(label, info.device)
+        idx = self.port.findData(current)
+        self.port.setCurrentIndex(idx if idx >= 0 else preferred)
+
+    def _port_url(self) -> str:
+        data = self.port.currentData()
+        text = self.port.currentText().strip()
+        if data and self.port.itemText(self.port.currentIndex()) == text:
+            return data
+        return text.split(" ")[0]
+
+    def _toggle_connection(self, on: bool) -> None:
+        if on and self.device is None:
+            self.connect_device()
+        elif not on and self.device is not None:
+            self.disconnect_device()
+
+    def connect_device(self) -> None:
+        url = self._port_url()
+        dev = None
+        try:
+            dev = Device(url).open()
+            dev.add_listener(self._inbox.append)
+            dev.can_open(self.bitrate.currentData(), self.mode.currentData())
+        except (DeviceError, OSError, ValueError) as exc:
+            if dev is not None:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+            QMessageBox.warning(self, "BusLink", f"Cannot connect to {url}:\n{exc}")
+            self.connect_btn.setChecked(False)
+            return
+        self.device = dev
+        self.sender.device = dev
+        self.lin.set_device(dev)
+        info = dev.info
+        self.st_device.setText(f"{info.name} · fw {info.firmware_str} · "
+                               f"{_fmt_bitrate(self.bitrate.currentData())} · {self.mode.currentText()}")
+        self._set_connected(True)
+
+    def disconnect_device(self) -> None:
+        dev, self.device = self.device, None
+        self.sender.device = None
+        self.lin.set_device(None)
+        if dev is not None:
+            dev.remove_listener(self._inbox.append)
+            for fn in (dev.can_close, dev.close):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        self.st_device.setText("Not connected")
+        self.st_state.setText("")
+        self._set_connected(False)
+
+    def _set_connected(self, connected: bool) -> None:
+        self.connect_btn.blockSignals(True)
+        self.connect_btn.setChecked(connected)
+        self.connect_btn.setText("Disconnect" if connected else "Connect")
+        self.connect_btn.blockSignals(False)
+        for w in (self.port, self.bitrate, self.mode):
+            w.setEnabled(not connected)
+        self.transmit.enabled_for_sending = connected
+
+    def _submit_frame(self, frame: p.CanFrame) -> None:
+        if not self.sender.submit(frame):
+            self.show_problem("transmit queue full")
+
+    # ------------------------------------------------------------ recording
+
+    def _toggle_log(self, on: bool) -> None:
+        if on:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Record trace", f"trace_{time.strftime('%Y%m%d_%H%M%S')}.log",
+                "candump log (*.log);;CSV (*.csv)")
+            if not path:
+                self.log_btn.setChecked(False)
+                return
+            self.start_log(path)
+        else:
+            self.stop_log()
+
+    def start_log(self, path: str) -> None:
+        self._log_fh, self._log_writer = open_writer(path)
+        self.log_btn.setText("Recording ●")
+
+    def stop_log(self) -> None:
+        if self._log_fh:
+            self._log_fh.close()
+        self._log_fh = self._log_writer = None
+        self.log_btn.setText("Record…")
+
+    # ------------------------------------------------------------ event pump
+
+    def _drain(self) -> None:
+        frames, lin_events = [], []
+        status = None
+        inbox = self._inbox
+        while inbox:
+            msg = inbox.popleft()
+            if isinstance(msg, p.CanRx):
+                tx = isinstance(msg, p.CanTxDone)
+                frames.append((msg.frame, tx))
+                if tx:
+                    self._tx_total += 1
+                else:
+                    self._rx_total += 1
+            elif isinstance(msg, p.LinRx):
+                lin_events.append(msg)
+            elif isinstance(msg, p.CanStatus):
+                status = msg
+        if self._log_writer:
+            for frame, tx in frames:
+                self._log_writer.write(frame, tx)
+        if frames and not self.pause_btn.isChecked():
+            view = self.trace_view.verticalScrollBar()
+            at_bottom = view.value() >= view.maximum() - 2
+            self.trace.add_frames(frames)
+            if at_bottom and not self.trace.fixed:
+                self.trace_view.scrollToBottom()
+        self.trace.refresh_highlights()
+        self.lin.add_events(lin_events)
+        if status:
+            color = STATE_COLORS[status.state]
+            self.st_state.setText(f"<span style='color:{color}'>●</span> "
+                                  f"{status.state.name.replace('_', ' ').lower()} "
+                                  f"· TEC {status.tec} · REC {status.rec}")
+        self._update_rates(len(frames))
+
+    def _update_rates(self, n: int) -> None:
+        now = time.monotonic()
+        self._rate_window.append((now, n))
+        while self._rate_window and now - self._rate_window[0][0] > 1.0:
+            self._rate_window.popleft()
+        rate = sum(c for _, c in self._rate_window)
+        if self.device:
+            self.st_rate.setText(f"{rate} frames/s")
+            lost = self.device.lost_events + self.device.dropped_events
+            self.st_counts.setText(f"RX {self._rx_total} · TX {self._tx_total}"
+                                   + (f" · lost {lost}" if lost else ""))
+
+    def show_problem(self, text: str) -> None:
+        self.st_problem.setText(text)
+        QTimer.singleShot(6000, lambda: self.st_problem.text() == text and self.st_problem.setText(""))
+
+    def closeEvent(self, event) -> None:
+        self.stop_log()
+        self.disconnect_device()
+        self.sender.stop()
+        super().closeEvent(event)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="buslink-gui")
+    ap.add_argument("--port", help="serial port or sim:// to select at start")
+    ap.add_argument("--connect", action="store_true", help="connect immediately")
+    args, qt_args = ap.parse_known_args(argv)
+    app = QApplication([sys.argv[0], *qt_args])
+    app.setApplicationName("BusLink")
+    apply_theme(app)
+    win = MainWindow()
+    if args.port:
+        idx = win.port.findData(args.port)
+        if idx >= 0:
+            win.port.setCurrentIndex(idx)
+        else:
+            win.port.setEditText(args.port)
+    if args.connect:
+        win.connect_btn.setChecked(True)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

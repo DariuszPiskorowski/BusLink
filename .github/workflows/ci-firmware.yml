@@ -1,0 +1,117 @@
+name: ci-firmware
+
+# STM32F105 firmware: real arm-none-eabi GCC build from the repository's CMake files and
+# toolchain file (Ninja), then ELF/BIN/HEX validation. Prebuilt images are never used:
+# firmware/bin is deleted from the workspace before configuring. The freshly built images
+# are uploaded as a test artifact only if the licence gate confirms the audited Ubuntu Noble
+# toolchain packages and the exact audited set of linked runtime-library objects.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build (defaults to the triggering commit)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: arm-none-eabi build + image checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Arm GNU toolchain, newlib, CMake and Ninja (Ubuntu packages)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi cmake ninja-build
+      - name: Toolchain is on PATH and complete
+        run: |
+          for tool in arm-none-eabi-gcc arm-none-eabi-objcopy arm-none-eabi-size arm-none-eabi-readelf arm-none-eabi-nm; do
+            command -v "$tool" || { echo "::error::$tool not found on PATH"; exit 1; }
+          done
+          arm-none-eabi-gcc --version
+          arm-none-eabi-gcc -print-file-name=nano.specs | grep -q / || { echo "::error::nano.specs missing"; exit 1; }
+          cmake --version
+          ninja --version
+      - name: Remove prebuilt images from the workspace (no reuse)
+        run: rm -rf firmware/bin
+      - name: Configure (repository toolchain file)
+        run: |
+          cmake -S firmware -B build/fw -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/firmware/cmake/arm-none-eabi.cmake" \
+            -DCMAKE_BUILD_TYPE=MinSizeRel
+          compiler=$(sed -n 's/^CMAKE_C_COMPILER:[A-Z]*=//p' build/fw/CMakeCache.txt)
+          echo "CMAKE_C_COMPILER=$compiler"
+          test "$(readlink -f "$(command -v "$compiler")")" = "$(readlink -f "$(command -v arm-none-eabi-gcc)")"
+      - name: Build ELF, BIN and HEX
+        run: cmake --build build/fw --verbose
+      - name: Size and ELF headers
+        run: |
+          arm-none-eabi-size -A build/fw/buslink.elf
+          arm-none-eabi-readelf -h -l build/fw/buslink.elf
+          tail -n 20 build/fw/buslink.map
+      - name: Validate entry, vector table, memory use, BIN and Intel HEX
+        run: |
+          mkdir -p out/firmware
+          python tools/ci/verify_firmware.py --elf build/fw/buslink.elf --bin build/fw/buslink.bin \
+            --hex build/fw/buslink.hex --json out/firmware/verify.json
+          # Cross-check the parser against binutils.
+          entry=$(arm-none-eabi-readelf -h build/fw/buslink.elf | awk '/Entry point address/ {print $4}')
+          python - "$entry" <<'PY'
+          import json, sys
+          report = json.load(open("out/firmware/verify.json"))
+          assert int(sys.argv[1], 16) == int(report["entry"], 16), (sys.argv[1], report["entry"])
+          print("readelf entry matches", report["entry"])
+          PY
+      - name: Toolchain record
+        run: |
+          dpkg-query -W -f='${Package} ${Version}\n' gcc-arm-none-eabi libnewlib-arm-none-eabi binutils-arm-none-eabi \
+            | tee out/firmware/packages.txt
+          {
+            echo "commit: $(git rev-parse HEAD)"
+            arm-none-eabi-gcc --version | head -n 1
+            cat out/firmware/packages.txt
+            echo "archive members linked (from build/fw/buslink.map):"
+            sed -n '/^Archive member included/,/^Discarded input sections/p' build/fw/buslink.map \
+              | grep -E '^[^[:space:]].*\.a\(' | sed 's/^/  /'
+          } > out/firmware/toolchain.txt
+          cat out/firmware/toolchain.txt
+      - name: Licence gate (audited Noble packages and exact linked runtime objects)
+        # Fails - and nothing is uploaded - if the packages or the linked archive members differ
+        # from what THIRD_PARTY_NOTICES.md documents for CI builds.
+        run: |
+          python tools/ci/check_firmware_licenses.py --map build/fw/buslink.map \
+            --packages out/firmware/packages.txt --gcc-version "$(arm-none-eabi-gcc -dumpfullversion)" \
+            --elf build/fw/buslink.elf --bin build/fw/buslink.bin --hex build/fw/buslink.hex \
+            --commit "$(git rev-parse HEAD)" --json out/firmware/firmware-license-review.json
+      - name: Collect tested images, notices and checksums
+        run: |
+          cp build/fw/buslink.elf build/fw/buslink.bin build/fw/buslink.hex out/firmware/
+          cp LICENSE THIRD_PARTY_NOTICES.md out/firmware/
+          (cd out/firmware && sha256sum buslink.elf buslink.bin buslink.hex > SHA256SUMS.txt)
+          cat out/firmware/SHA256SUMS.txt
+      - name: Upload policy guard (images only with an approved licence review)
+        run: python tools/ci/check_upload_policy.py out/firmware --allow-firmware
+      - name: Upload firmware test artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware
+          path: out/firmware
+          retention-days: 14
+          if-no-files-found: error

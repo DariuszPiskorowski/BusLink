@@ -1,0 +1,89 @@
+name: ci-host
+
+# Host package: install from host/pyproject.toml, pytest, real simulator CLI probe and an
+# offscreen GUI smoke test on native x64 Linux, x64 Windows and ARM64 Windows interpreters.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test (defaults to the triggering commit)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Byte-compile all Python sources
+        run: python -m compileall -q host protocol tools packaging firmware/protocol/test
+      - name: Install YAML parser for the workflow policy tests
+        run: python -m pip install "pyyaml==6.0.3"
+      - name: CI tool and workflow policy tests
+        run: python -m unittest discover -s tools/ci/tests -v
+
+  test:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: "ubuntu x64 py3.10", os: ubuntu-24.04, python: "3.10", arch: x64 }
+          - { label: "ubuntu x64 py3.13", os: ubuntu-24.04, python: "3.13", arch: x64 }
+          - { label: "windows x64 py3.13", os: windows-2025, python: "3.13", arch: x64 }
+          - { label: "windows arm64 py3.13", os: windows-11-arm, python: "3.13", arch: arm64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.arch }}
+      - name: Check that Python runs natively on ${{ matrix.arch }}
+        run: python tools/ci/check_python_arch.py --expect ${{ matrix.arch }}
+      - name: Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+      - name: Install host package with test extra from pyproject
+        run: python -m pip install "./host[test]"
+      - name: Install pinned Qt for Python (modules BusLink imports)
+        run: python -m pip install "PySide6-Essentials==6.12.1"
+      - name: Confirm the installed package (not the source tree) is used
+        shell: python
+        run: |
+          import os, buslink
+          path = os.path.abspath(buslink.__file__)
+          print(path)
+          assert "site-packages" in path, "buslink was imported from the source tree"
+      - name: pytest
+        working-directory: host
+        run: pytest -p no:cacheprovider -v
+      - name: Simulator CLI probe
+        run: python tools/ci/sim_probe.py
+      - name: GUI smoke test (offscreen, simulator)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tools/ci/gui_smoke.py

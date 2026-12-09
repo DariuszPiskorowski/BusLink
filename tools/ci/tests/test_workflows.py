@@ -1,0 +1,147 @@
+"""Policy checks for .github/workflows (needs PyYAML)."""
+import re
+import unittest
+
+from _paths import WORKFLOWS
+
+try:
+    import yaml
+except ModuleNotFoundError:  # pragma: no cover - CI installs PyYAML for this job
+    yaml = None
+
+EXPECTED = {"ci-host.yml", "ci-protocol.yml", "ci-firmware.yml", "build-windows.yml", "release.yml"}
+PINNED = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@]+)?@[0-9a-f]{40}$")
+UNSAFE_IN_RUN = ("${{ inputs.", "${{ github.event", "${{ github.head_ref", "${{ steps.")
+
+
+def triggers(doc: dict) -> dict:
+    # PyYAML (YAML 1.1) reads the bare key `on` as boolean True.
+    on = doc.get("on", doc.get(True))
+    return {on: None} if isinstance(on, str) else dict(on)
+
+
+@unittest.skipIf(yaml is None, "PyYAML not installed")
+class WorkflowPolicyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.files = {p.name: p for p in WORKFLOWS.glob("*.yml")}
+        cls.docs = {name: yaml.safe_load(p.read_text(encoding="utf-8")) for name, p in cls.files.items()}
+
+    def steps(self):
+        for name, doc in self.docs.items():
+            for job_id, job in doc["jobs"].items():
+                for step in job.get("steps", []):
+                    yield name, job_id, step
+
+    def test_expected_workflows_exist(self):
+        self.assertEqual(set(self.files), EXPECTED)
+
+    def test_read_only_permissions(self):
+        for name, doc in self.docs.items():
+            with self.subTest(workflow=name):
+                self.assertEqual(doc.get("permissions"), {"contents": "read"})
+                for job_id, job in doc["jobs"].items():
+                    perms = job.get("permissions", {})
+                    self.assertNotIn("write", str(perms), f"{job_id} requests write access")
+
+    def test_no_dangerous_triggers_secrets_or_self_hosted(self):
+        for name, path in self.files.items():
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=name):
+                self.assertNotIn("pull_request_target", triggers(self.docs[name]))
+                self.assertNotIn("secrets.", text)
+                self.assertNotIn("self-hosted", text)
+                self.assertNotIn("GITHUB_TOKEN", text)
+                self.assertNotIn("contents: write", text)
+
+    def test_runners_are_github_hosted(self):
+        allowed = {"ubuntu-24.04", "windows-2025", "windows-11-arm", "${{ matrix.os }}"}
+        for name, doc in self.docs.items():
+            for job_id, job in doc["jobs"].items():
+                if "uses" in job:
+                    continue
+                with self.subTest(workflow=name, job=job_id):
+                    self.assertIn(job["runs-on"], allowed)
+                    for entry in job.get("strategy", {}).get("matrix", {}).get("include", []):
+                        if "os" in entry:
+                            self.assertIn(entry["os"], allowed)
+
+    def test_actions_are_pinned_to_commit_sha(self):
+        for name, path in self.files.items():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                m = re.match(r"\s*(?:-\s*)?uses:\s*(\S+)(.*)$", line)
+                if not m or m.group(1).startswith("./"):
+                    continue
+                with self.subTest(workflow=name, uses=m.group(1)):
+                    self.assertRegex(m.group(1), PINNED)
+                    self.assertRegex(m.group(2), r"#\s*v\d", "pinned SHA needs a version comment")
+
+    def test_checkout_does_not_persist_credentials(self):
+        for name, job_id, step in self.steps():
+            if str(step.get("uses", "")).startswith("actions/checkout@"):
+                with self.subTest(workflow=name, job=job_id):
+                    self.assertIs(step.get("with", {}).get("persist-credentials"), False)
+
+    def test_no_untrusted_expressions_in_run_scripts(self):
+        for name, job_id, step in self.steps():
+            run = step.get("run", "")
+            for token in UNSAFE_IN_RUN:
+                with self.subTest(workflow=name, job=job_id, step=step.get("name")):
+                    self.assertNotIn(token, run)
+
+    def test_every_upload_is_guarded(self):
+        for name, doc in self.docs.items():
+            for job_id, job in doc["jobs"].items():
+                guarded = False
+                for step in job.get("steps", []):
+                    if "check_upload_policy.py" in step.get("run", ""):
+                        guarded = True
+                    if str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                        with self.subTest(workflow=name, job=job_id):
+                            self.assertTrue(guarded, "upload without a preceding policy guard")
+
+    def test_firmware_images_only_after_licence_gate(self):
+        # Only the firmware workflow and the release candidate may carry firmware images.
+        for name, doc in self.docs.items():
+            if name not in ("ci-firmware.yml", "release.yml"):
+                self.assertNotIn("--allow-firmware", str(doc), name)
+        steps = self.docs["ci-firmware.yml"]["jobs"]["build"]["steps"]
+        runs = [step.get("run", "") for step in steps]
+        gate = next(i for i, r in enumerate(runs) if "check_firmware_licenses.py" in r)
+        copy = next(i for i, r in enumerate(runs) if "cp build/fw/buslink.elf" in r)
+        guard = next(i for i, r in enumerate(runs) if "check_upload_policy.py out/firmware --allow-firmware" in r)
+        upload = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+        self.assertLess(gate, copy)
+        self.assertLess(copy, guard)
+        self.assertLess(guard, upload)
+        self.assertEqual(steps[upload]["with"]["path"], "out/firmware")
+        self.assertIn("rm -rf firmware/bin", "\n".join(runs))
+        self.assertNotIn("buslink.map out/firmware", "\n".join(runs))
+
+    def test_windows_binaries_are_never_uploaded(self):
+        doc = self.docs["build-windows.yml"]
+        for step in doc["jobs"]["bundle"]["steps"]:
+            if str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                self.assertEqual(step["with"]["path"], "out/meta")
+                self.assertNotIn("--allow-firmware", str(doc))
+
+    def test_release_is_manual_and_gated(self):
+        doc = self.docs["release.yml"]
+        self.assertEqual(set(triggers(doc)), {"workflow_dispatch"})
+        self.assertEqual(set(triggers(doc)["workflow_dispatch"]["inputs"]), {"version", "sha"})
+        jobs = doc["jobs"]
+        for called in ("host", "protocol", "firmware", "windows"):
+            self.assertEqual(jobs[called]["with"]["ref"], "${{ inputs.sha }}")
+        self.assertEqual(set(jobs["candidate"]["needs"]), {"validate", "host", "protocol", "firmware", "windows"})
+        text = self.files["release.yml"].read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(gh release|softprops|create-release|git push|git tag)")
+
+    def test_called_workflows_accept_ref(self):
+        for name in EXPECTED - {"release.yml"}:
+            with self.subTest(workflow=name):
+                call = triggers(self.docs[name])["workflow_call"]
+                self.assertIn("ref", call["inputs"])
+
+
+if __name__ == "__main__":
+    unittest.main()

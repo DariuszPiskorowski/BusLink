@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "buslink"
+version = "0.1.0"
+description = "Host library, CLI and GUI for the BusLink CAN/LIN USB interface"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["pyserial>=3.5"]
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.5"]
+test = ["pytest>=7"]
+
+[project.scripts]
+buslink = "buslink.cli:main"
+
+[project.gui-scripts]
+buslink-gui = "buslink.gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["buslink*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

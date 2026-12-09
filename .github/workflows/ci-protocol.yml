@@ -1,0 +1,96 @@
+name: ci-protocol
+
+# Portable C protocol core: CMake + CTest against the shared CRC/COBS/packet vectors, and a
+# check that protocol/vectors.json is exactly what the Python reference generator produces.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test (defaults to the triggering commit)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  ctest:
+    name: ctest (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang
+          cmake --version
+          ninja --version
+          ${{ matrix.cc }} --version
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+        run: cmake -S firmware/protocol -B build/proto -G Ninja -DPython3_EXECUTABLE="$(command -v python)"
+      - name: Build
+        run: cmake --build build/proto
+      - name: CTest (shared vectors)
+        run: ctest --test-dir build/proto --output-on-failure
+
+  vectors:
+    name: vector regeneration is consistent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install generator dependency (buslink imports pyserial)
+        run: python -m pip install "pyserial==3.5"
+      - name: Regenerate protocol/vectors.json and compare with the committed file
+        # The committed file uses CRLF line endings; the generator writes the platform's
+        # newline, so the comparison normalises line endings and nothing else.
+        run: |
+          mkdir -p build
+          cp protocol/vectors.json build/vectors.committed.json
+          python protocol/gen_vectors.py
+          python - <<'PY'
+          import pathlib, sys
+          committed = pathlib.Path("build/vectors.committed.json").read_bytes().replace(b"\r\n", b"\n")
+          regenerated = pathlib.Path("protocol/vectors.json").read_bytes().replace(b"\r\n", b"\n")
+          if committed != regenerated:
+              sys.exit("protocol/vectors.json is out of date: run python protocol/gen_vectors.py")
+          print("protocol/vectors.json matches the generator output")
+          PY
+      - name: C header generation is deterministic
+        run: |
+          mkdir -p build
+          python firmware/protocol/test/gen_vectors_h.py protocol/vectors.json build/vectors_a.h
+          python firmware/protocol/test/gen_vectors_h.py protocol/vectors.json build/vectors_b.h
+          cmp build/vectors_a.h build/vectors_b.h
+          mkdir -p build/direct
+          cp build/vectors_a.h build/direct/vectors.h
+      - name: Direct gcc build of the host test (README recipe, warnings as errors)
+        run: |
+          gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -Ibuild/direct -Ifirmware/protocol \
+            -o build/test_proto_direct firmware/protocol/test/test_proto.c firmware/protocol/*.c
+          ./build/test_proto_direct
