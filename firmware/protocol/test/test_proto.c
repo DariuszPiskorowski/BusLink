@@ -103,6 +103,28 @@ static void test_stream(void)
     CHECK(dec.errors == 3, "stream errors %lu != 3 (noise, crc, runaway)", (unsigned long)dec.errors);
 }
 
+static void test_stream_session_reset(void)
+{
+    uint8_t frame[BL_MAX_FRAME];
+    size_t n = bl_frame_build(BL_GET_INFO, 17, NULL, 0, frame, sizeof frame);
+    bl_decoder_t dec;
+    bl_packet_t pkt;
+    bl_decoder_init(&dec);
+    CHECK(n > 2, "GET_INFO frame for session test");
+    if (n <= 2)
+        return;
+
+    for (size_t i = 0; i < n - 1; i++)
+        CHECK(!bl_decoder_feed(&dec, frame[i], &pkt), "unterminated frame dispatched");
+    bl_decoder_init(&dec); /* same reset the firmware uses between USB sessions */
+    CHECK(!bl_decoder_feed(&dec, frame[n - 1], &pkt), "old frame survived a session reset");
+
+    int got = 0;
+    for (size_t i = 0; i < n; i++)
+        got += bl_decoder_feed(&dec, frame[i], &pkt);
+    CHECK(got == 1 && pkt.type == BL_GET_INFO && pkt.seq == 17, "new session did not decode independently");
+}
+
 static void test_can_tx_validation(void)
 {
     uint8_t p[16] = {0};
@@ -138,6 +160,7 @@ int main(void)
     test_cobs();
     test_packets();
     test_stream();
+    test_stream_session_reset();
     test_can_tx_validation();
     test_lin();
     printf("%d checks, %d failures\n", checks, failures);

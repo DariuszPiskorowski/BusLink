@@ -60,6 +60,9 @@ changed. Prebuilt images from the repository history are never uploaded.
 
 ## Windows binaries policy
 
+Per-form LGPLv3 compliance plans (contents, source delivery, replacement and recombination
+tests): [windows/lgpl/README.md](windows/lgpl/README.md).
+
 Windows bundles contain Qt, PySide6 and shiboken6 (LGPL-3.0-only chosen, see
 `THIRD_PARTY_NOTICES.md`). Until a bundle has been approved as LGPL-compliant:
 

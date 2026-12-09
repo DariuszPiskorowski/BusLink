@@ -146,6 +146,27 @@ void USART1_IRQHandler(void)
     }
 }
 
+/* TJA1021 SLP_N is hard-wired high (normal mode): the transceiver drives the bus from TXD whenever
+ * the board is powered. While USART1 is off, PB6 is a push-pull output held high (recessive). */
+static void tx_pin_recessive(void)
+{
+    gpio_write(BOARD_LIN_PORT, BOARD_LIN_TX_PIN, true);
+    gpio_config(BOARD_LIN_PORT, BOARD_LIN_TX_PIN, GPIO_OUT_PP_2M);
+}
+
+static void usart1_reset_and_stop(void)
+{
+    RCC_APB2RSTR |= RCC_APB2ENR_USART1;
+    RCC_APB2RSTR &= ~RCC_APB2ENR_USART1;
+    RCC_APB2ENR &= ~RCC_APB2ENR_USART1;
+}
+
+void lin_init(void)
+{
+    RCC_APB2ENR |= RCC_APB2ENR_IOPB;
+    tx_pin_recessive();
+}
+
 int lin_open(uint32_t baud, uint8_t role)
 {
     if (l.open)
@@ -153,9 +174,12 @@ int lin_open(uint32_t baud, uint8_t role)
     if (baud < 1000 || baud > 20000 || role > BL_LIN_SLAVE)
         return BL_NACK_BAD_PARAM;
 
+    nvic_disable(IRQ_USART1);
+    tx_pin_recessive(); /* stays recessive until USART1 drives an idle (high) line */
     RCC_APB2ENR |= RCC_APB2ENR_AFIO | RCC_APB2ENR_IOPB | RCC_APB2ENR_USART1;
+    RCC_APB2RSTR |= RCC_APB2ENR_USART1; /* clean USART state, no stale flags */
+    RCC_APB2RSTR &= ~RCC_APB2ENR_USART1;
     AFIO_MAPR = (AFIO_MAPR & ~(7u << 24)) | AFIO_MAPR_USART1_REMAP | AFIO_MAPR_SWJ_SWD_ONLY;
-    gpio_config(BOARD_LIN_PORT, BOARD_LIN_TX_PIN, GPIO_AF_PP_50M);
     gpio_config(BOARD_LIN_PORT, BOARD_LIN_RX_PIN, GPIO_IN_PULL);
     gpio_write(BOARD_LIN_PORT, BOARD_LIN_RX_PIN, true);
 
@@ -170,10 +194,10 @@ int lin_open(uint32_t baud, uint8_t role)
     USART1_CR2 = USART_CR2_LINEN | USART_CR2_LBDL | USART_CR2_LBDIE; /* 11-bit break detection */
     USART1_CR3 = 0;
     USART1_CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE | USART_CR1_RXNEIE;
-    nvic_enable(IRQ_USART1);
-
-    gpio_write(BOARD_LIN_SLP_PORT, BOARD_LIN_SLP_PIN, true); /* TJA1021 normal mode */
+    gpio_config(BOARD_LIN_PORT, BOARD_LIN_TX_PIN, GPIO_AF_PP_50M); /* USART TX idles high */
+    nvic_clear_pending(IRQ_USART1);
     l.open = true;
+    nvic_enable(IRQ_USART1);
     return 0;
 }
 
@@ -182,10 +206,15 @@ void lin_close(void)
     if (!l.open)
         return;
     nvic_disable(IRQ_USART1);
+    tx_pin_recessive(); /* before the USART stops driving the pin */
     USART1_CR1 = 0;
-    gpio_write(BOARD_LIN_SLP_PORT, BOARD_LIN_SLP_PIN, false); /* TJA1021 sleep */
-    gpio_config(BOARD_LIN_PORT, BOARD_LIN_TX_PIN, GPIO_IN_FLOAT);
+    usart1_reset_and_stop();
+    nvic_clear_pending(IRQ_USART1);
+    uint32_t primask = irq_save();
+    l.state = RX_IDLE;
+    l.tx_n = l.tx_i = 0;
     l.open = false;
+    irq_restore(primask);
 }
 
 bool lin_is_open(void) { return l.open; }
@@ -221,6 +250,13 @@ int lin_set_response(uint8_t id, const uint8_t *data, uint8_t len, uint8_t check
     memcpy(r->data, data, len);
     irq_restore(primask);
     return 0;
+}
+
+void lin_clear_responses(void)
+{
+    uint32_t primask = irq_save();
+    memset(l.responses, 0, sizeof l.responses);
+    irq_restore(primask);
 }
 
 void lin_poll(void)

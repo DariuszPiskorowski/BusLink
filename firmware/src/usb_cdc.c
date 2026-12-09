@@ -28,6 +28,7 @@
 #define MAX_IN_TRANSFER (EP2_TX_WORDS * 4u - 1u) /* 511: never a multiple of 64, so no ZLP needed */
 
 #define TX_RING_SIZE 4096u /* power of two */
+#define CORE_WAIT_US 10000u /* upper bound for core reset / FIFO flush / AHB idle waits */
 
 static const uint8_t s_device_desc[18] = {
     18, 1, 0x00, 0x02, 0x02, 0x00, 0x00, EP0_SIZE,
@@ -52,8 +53,10 @@ static const char *const s_strings[] = {NULL, "BusLink", BOARD_NAME, NULL /* ser
 
 static struct {
     usb_rx_cb_t on_rx;
+    usb_session_end_cb_t on_session_end;
     const char *serial;
     bool configured;
+    bool failed; /* core did not respond: disconnected until power-on/reset */
     uint8_t config_value;
     bool in_busy;
     uint32_t in_len;
@@ -107,11 +110,27 @@ static void ep_out_arm(unsigned ep)
     OTG_DOEPCTL(ep) |= DEPCTL_EPENA | DEPCTL_CNAK;
 }
 
-static void flush_tx_fifos(void)
+static void usb_fail(void);
+
+/* Waits until (GRSTCTL & mask) is set (want_set) or clear. Bounded; on timeout the core is
+ * considered failed and the device disconnects (usb_fail). */
+static bool wait_grstctl(uint32_t mask, bool want_set)
 {
-    OTG_GRSTCTL = GRSTCTL_TXFFLSH | GRSTCTL_TXFNUM_ALL;
-    while (OTG_GRSTCTL & GRSTCTL_TXFFLSH) {
+    uint32_t t0 = time_us();
+    while (((OTG_GRSTCTL & mask) != 0u) != want_set) {
+        if (time_us() - t0 > CORE_WAIT_US) {
+            usb_fail();
+            return false;
+        }
     }
+    return true;
+}
+
+/* fifo: GRSTCTL.TXFNUM value, 0..3 for one IN endpoint FIFO or 0x10 for all of them. */
+static bool flush_tx_fifo(uint32_t fifo)
+{
+    OTG_GRSTCTL = GRSTCTL_TXFFLSH | (fifo << 6);
+    return wait_grstctl(GRSTCTL_TXFFLSH, false);
 }
 
 /* ------------------------------------------------------------------ control endpoint */
@@ -172,6 +191,29 @@ static void configure_endpoints(void)
     u.in_busy = false;
 }
 
+static void end_session(void)
+{
+    u.configured = false;
+    u.config_value = 0;
+    u.in_busy = false;
+    u.in_len = 0;
+    u.head = u.tail;
+    if (u.on_session_end)
+        u.on_session_end();
+}
+
+/* Hardware timeout: release D+ (soft disconnect), power the transceiver and VBUS comparator down
+ * and stop all USB processing until power-on/reset. PA9 is not touched (stays an input). */
+static void usb_fail(void)
+{
+    if (u.failed)
+        return;
+    u.failed = true;
+    OTG_DCTL |= DCTL_SDIS;
+    OTG_GCCFG = 0;
+    end_session();
+}
+
 static void handle_setup(void)
 {
     const uint8_t *s = u.setup;
@@ -200,10 +242,16 @@ static void handle_setup(void)
             ep0_status_in();
             return;
         case 0x09: /* SET_CONFIGURATION */
-            u.config_value = (uint8_t)value;
-            u.configured = value == 1;
-            if (u.configured)
+            if (value > 1u) {
+                ep0_stall();
+                return;
+            }
+            end_session();
+            if (value == 1u) {
+                u.config_value = 1;
+                u.configured = true;
                 configure_endpoints();
+            }
             ep0_status_in();
             return;
         case 0x08: /* GET_CONFIGURATION */
@@ -255,16 +303,18 @@ static void ep0_in_done(void)
 
 static void bus_reset(void)
 {
+    end_session(); /* stop CAN/LIN before waiting for the USB FIFOs */
     for (unsigned ep = 0; ep < 4; ep++) {
         OTG_DIEPCTL(ep) = (ep ? 0 : OTG_DIEPCTL(0)) | DEPCTL_SNAK;
         OTG_DOEPCTL(ep) |= DEPCTL_SNAK;
         OTG_DIEPINT(ep) = 0xFFu;
         OTG_DOEPINT(ep) = 0xFFu;
     }
-    flush_tx_fifos();
+    if (!flush_tx_fifo(0x10u)) /* all IN FIFOs */
+        return;
     OTG_GRSTCTL = GRSTCTL_RXFFLSH;
-    while (OTG_GRSTCTL & GRSTCTL_RXFFLSH) {
-    }
+    if (!wait_grstctl(GRSTCTL_RXFFLSH, false))
+        return;
     OTG_GRXFSIZ = RX_FIFO_WORDS;
     OTG_DIEPTXF0 = (EP0_TX_WORDS << 16) | RX_FIFO_WORDS;
     OTG_DIEPTXF(1) = (EP1_TX_WORDS << 16) | (RX_FIFO_WORDS + EP0_TX_WORDS);
@@ -274,9 +324,7 @@ static void bus_reset(void)
     OTG_DIEPMSK = DEPINT_XFRC;
     OTG_DOEPMSK = 0;
     OTG_DAINTMSK = 0x000F000Fu;
-    u.configured = false;
-    u.config_value = 0;
-    u.in_busy = false;
+    u.ep0_out_request = 0;
     u.ep0_left = 0;
     u.ep0_zlp = false;
     ep0_out_arm();
@@ -291,8 +339,12 @@ static void handle_rx_fifo(void)
 
     switch (kind) {
     case 6: /* SETUP data */
-        if (OTG_DIEPTSIZ(0) & DEPTSIZ_PKTCNT(3)) /* stale IN data from an aborted transfer */
-            flush_tx_fifos();
+        /* Stale EP0 IN data from an aborted control transfer: flush the EP0 TX FIFO only (TXFNUM 0).
+         * Flushing all FIFOs would also drop a bulk IN transfer in progress on EP2, whose completion
+         * would then never arrive and leave u.in_busy set. */
+        if (OTG_DIEPTSIZ(0) & DEPTSIZ_PKTCNT(3))
+            if (!flush_tx_fifo(0u))
+                return;
         u.ep0_left = 0;
         u.ep0_zlp = false;
         fifo_read(u.setup, count < 8 ? count : 8);
@@ -318,7 +370,7 @@ static void handle_rx_fifo(void)
             uint32_t n = count < sizeof buf ? count : sizeof buf;
             fifo_read(buf, n);
             fifo_read(NULL, count - n);
-            if (u.on_rx)
+            if (u.configured && u.on_rx)
                 u.on_rx(buf, n);
         } else {
             fifo_read(NULL, count);
@@ -327,7 +379,7 @@ static void handle_rx_fifo(void)
     case 3: /* OUT transfer complete */
         if (ep == 0)
             ep0_out_arm();
-        else if (ep == EP_OUT)
+        else if (ep == EP_OUT && u.configured)
             ep_out_arm(EP_OUT);
         break;
     default:
@@ -355,32 +407,30 @@ static void start_in_transfer(void)
 
 /* ------------------------------------------------------------------ API */
 
-void usb_cdc_init(const char *serial, usb_rx_cb_t on_rx)
+void usb_cdc_init(const char *serial, usb_rx_cb_t on_rx, usb_session_end_cb_t on_session_end)
 {
     static const uint8_t default_coding[7] = {0x00, 0xC2, 0x01, 0x00, 0, 0, 8}; /* 115200 8N1, cosmetic */
     memcpy(u.line_coding, default_coding, sizeof default_coding);
     u.serial = serial;
     u.on_rx = on_rx;
+    u.on_session_end = on_session_end;
 
-    /* VBUS sensing on PA9 (pin 42). Bus powered, so VBUS is there: if the pin reads low it is not wired. */
+    /* VBUS sensing on PA9 (pin 42): B-device VBUS comparator (RM0008 OTG_FS_GCCFG.VBUSBSEN, bit 19).
+     * PA9 stays a plain input and is never driven or pulled. The core requires a valid B-session.
+     * A floating or unrouted PA9 is not a valid hardware configuration and there is no bypass;
+     * see docs/hardware/first-bringup.md. */
     RCC_APB2ENR |= RCC_APB2ENR_IOPA;
-    gpio_config(BOARD_VBUS_PORT, BOARD_VBUS_PIN, GPIO_IN_PULL);
-    gpio_write(BOARD_VBUS_PORT, BOARD_VBUS_PIN, false); /* pull-down */
-    delay_us(100);
-    if (!gpio_read(BOARD_VBUS_PORT, BOARD_VBUS_PIN)) {
-        gpio_config(BOARD_VBUS_PORT, BOARD_VBUS_PIN, GPIO_OUT_PP_2M);
-        gpio_write(BOARD_VBUS_PORT, BOARD_VBUS_PIN, true);
-    } else {
-        gpio_config(BOARD_VBUS_PORT, BOARD_VBUS_PIN, GPIO_IN_FLOAT);
-    }
+    gpio_config(BOARD_VBUS_PORT, BOARD_VBUS_PIN, GPIO_IN_FLOAT);
 
     RCC_AHBENR |= RCC_AHBENR_OTGFS;
     delay_us(10);
-    while (!(OTG_GRSTCTL & GRSTCTL_AHBIDL)) {
-    }
+    OTG_DCTL |= DCTL_SDIS; /* no D+ pull-up until the core is fully set up */
+    if (!wait_grstctl(GRSTCTL_AHBIDL, true))
+        return;
     OTG_GRSTCTL = GRSTCTL_CSRST;
-    while (OTG_GRSTCTL & GRSTCTL_CSRST) {
-    }
+    if (!wait_grstctl(GRSTCTL_CSRST, false))
+        return;
+    OTG_DCTL |= DCTL_SDIS; /* the core reset restores the default; keep D+ released */
     delay_us(10);
     OTG_GUSBCFG = GUSBCFG_FDMOD | GUSBCFG_PHYSEL | GUSBCFG_TRDT(9);
     delay_us(25000); /* forced device mode takes effect after 25 ms */
@@ -388,27 +438,45 @@ void usb_cdc_init(const char *serial, usb_rx_cb_t on_rx)
     OTG_PCGCCTL = 0;
     OTG_DCFG = (OTG_DCFG & ~3u) | DCFG_DSPD_FS;
     OTG_GINTSTS = 0xFFFFFFFFu;
-    OTG_GINTMSK = GINTSTS_RXFLVL | GINTSTS_USBSUSP | GINTSTS_USBRST | GINTSTS_ENUMDNE | GINTSTS_IEPINT |
-                  GINTSTS_WKUPINT;
+    OTG_GINTMSK = GINTSTS_OTGINT | GINTSTS_RXFLVL | GINTSTS_USBSUSP | GINTSTS_USBRST | GINTSTS_ENUMDNE |
+                  GINTSTS_IEPINT | GINTSTS_WKUPINT;
     OTG_GAHBCFG = 0; /* polled: no interrupt line */
     OTG_DCTL &= ~DCTL_SDIS; /* D+ pull-up on */
 }
 
 void usb_cdc_poll(void)
 {
+    if (u.failed)
+        return;
     uint32_t status = OTG_GINTSTS;
 
+    if (status & GINTSTS_OTGINT) {
+        uint32_t otg = OTG_GOTGINT;
+        OTG_GOTGINT = otg; /* write-1-to-clear */
+        if (otg & GOTGINT_SEDET)
+            end_session();
+    }
+    /* Reject stale endpoint work when VBUS has dropped, even if a session-end event was missed. */
+    if (!(OTG_GOTGCTL & GOTGCTL_BSVLD)) {
+        if (u.configured)
+            end_session();
+        return;
+    }
     if (status & GINTSTS_USBRST) {
         OTG_GINTSTS = GINTSTS_USBRST;
         bus_reset();
+        if (u.failed)
+            return;
     }
     if (status & GINTSTS_ENUMDNE) {
         OTG_GINTSTS = GINTSTS_ENUMDNE;
         OTG_DIEPCTL(0) &= ~3u; /* EP0 max packet 64 */
         OTG_DCTL |= DCTL_CGINAK;
     }
-    for (int guard = 0; (OTG_GINTSTS & GINTSTS_RXFLVL) && guard < 16; guard++)
+    for (int guard = 0; !u.failed && (OTG_GINTSTS & GINTSTS_RXFLVL) && guard < 16; guard++)
         handle_rx_fifo();
+    if (u.failed)
+        return;
 
     if (OTG_DIEPINT(0) & DEPINT_XFRC) {
         OTG_DIEPINT(0) = DEPINT_XFRC;
@@ -427,6 +495,8 @@ void usb_cdc_poll(void)
 }
 
 bool usb_cdc_configured(void) { return u.configured; }
+
+bool usb_cdc_failed(void) { return u.failed; }
 
 size_t usb_cdc_tx_free(void) { return TX_RING_SIZE - ring_used(); }
 

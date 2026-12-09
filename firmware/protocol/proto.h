@@ -121,6 +121,11 @@ static inline uint32_t bl_get_u32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* Payload length check for commands with a fixed payload size (docs/protocol.md section 3).
+ * Returns 0, or BL_NACK_BAD_LENGTH when `type` has a fixed size and `len` differs. Variable-length
+ * commands (CAN_TX, LIN_RESPONSE) and unknown types return 0 and are checked elsewhere. */
+int bl_check_command_length(uint8_t type, uint16_t len);
+
 /* CAN_TX payload -> frame. Returns 0 or a BL_NACK_* code. */
 int bl_parse_can_tx(const bl_packet_t *pkt, bl_can_frame_t *frame);
 

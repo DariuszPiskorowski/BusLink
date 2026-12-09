@@ -10,7 +10,9 @@
 #define PCLK2_HZ 72000000u
 #define BOOT_REQUEST_MAGIC 0xB007D0F0u
 
-/* Returns false if the crystal did not start (then we run on HSI, without USB). */
+/* 8 MHz HSE -> PLL 72 MHz. Every wait is bounded. Returns false if the crystal, the PLL or the clock
+ * switch failed. HSI is requested, but the clock constants below do not apply on failure.
+ * The caller must leave the time base, USB, CAN and LIN stopped. */
 bool clock_init(void);
 void timebase_init(void);
 uint32_t time_us(void);   /* wraps every ~71 min, like the protocol timestamps */

@@ -5,24 +5,51 @@
 extern volatile uint32_t g_boot_request;
 static volatile uint32_t s_tim2_wraps; /* TIM2 is 16-bit: software extends it */
 
+/* Bounded polling loops. They run before any time base exists, so they count iterations only; the
+ * limits are far above the documented start-up times (HSE: ms range, PLL lock: ~200 us, clock switch:
+ * a few cycles) at any core clock the MCU can run at here (HSI 8 MHz or PLL). */
+#define HSE_START_LOOPS 500000u
+#define PLL_LOCK_LOOPS 200000u
+#define SWITCH_LOOPS 200000u
+
+/* Request HSI; leave the active clock source enabled if the switch cannot be confirmed. */
+static void clock_fallback_hsi(void)
+{
+    RCC_CFGR &= ~3u; /* SW = HSI */
+    for (uint32_t i = 0; (RCC_CFGR & (3u << 2)) != 0u; i++)
+        if (i >= SWITCH_LOOPS)
+            return;
+    RCC_CR &= ~RCC_CR_PLLON;
+    RCC_CR &= ~RCC_CR_HSEON;
+}
+
 bool clock_init(void)
 {
     RCC_CR |= RCC_CR_HSEON;
-    for (uint32_t i = 0; !(RCC_CR & RCC_CR_HSERDY); i++)
-        if (i > 500000u)
+    uint32_t i = 0;
+    while (!(RCC_CR & RCC_CR_HSERDY))
+        if (++i > HSE_START_LOOPS) {
+            clock_fallback_hsi();
             return false;
+        }
 
-    FLASH_ACR = (1u << 4) | 2u; /* prefetch, 2 wait states for 72 MHz */
+    FLASH_ACR = (1u << 4) | 2u; /* prefetch, 2 wait states for 72 MHz (also valid at lower clocks) */
     RCC_CFGR2 = 0;              /* PREDIV1 = HSE / 1 */
     RCC_CFGR = (7u << 18)       /* PLLMUL x9 -> 72 MHz */
                | (1u << 16)     /* PLL source PREDIV1 */
                | (4u << 8);     /* APB1 /2 = 36 MHz; APB2 = AHB = 72 MHz; OTGFSPRE=0: 144/3 = 48 MHz */
     RCC_CR |= RCC_CR_PLLON;
-    while (!(RCC_CR & RCC_CR_PLLRDY)) {
-    }
+    for (i = 0; !(RCC_CR & RCC_CR_PLLRDY); i++)
+        if (i > PLL_LOCK_LOOPS) {
+            clock_fallback_hsi();
+            return false;
+        }
     RCC_CFGR |= 2u; /* SYSCLK = PLL */
-    while ((RCC_CFGR & (3u << 2)) != (2u << 2)) {
-    }
+    for (i = 0; (RCC_CFGR & (3u << 2)) != (2u << 2); i++)
+        if (i > SWITCH_LOOPS) {
+            clock_fallback_hsi();
+            return false;
+        }
     return true;
 }
 

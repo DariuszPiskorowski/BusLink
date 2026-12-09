@@ -141,3 +141,28 @@ uint8_t bl_lin_checksum(const uint8_t *data, size_t len, int pid)
     }
     return (uint8_t)~sum;
 }
+
+int bl_check_command_length(uint8_t type, uint16_t len)
+{
+    int expected;
+    switch (type) {
+    case BL_CAN_OPEN:
+    case BL_LIN_OPEN:
+        expected = 5;
+        break;
+    case BL_CAN_FILTER:
+        expected = 10;
+        break;
+    case BL_LIN_HEADER:
+        expected = 1;
+        break;
+    case BL_CAN_CLOSE:
+    case BL_LIN_CLOSE:
+    case BL_ENTER_BOOTLOADER:
+        expected = 0;
+        break;
+    default:
+        return 0;
+    }
+    return len == expected ? 0 : BL_NACK_BAD_LENGTH;
+}

@@ -9,7 +9,7 @@ add_subdirectory(protocol)
 target_compile_options(bl_protocol PRIVATE ${CPU_FLAGS} -ffunction-sections -fdata-sections)
 
 add_executable(buslink.elf
-  src/startup.c src/system.c src/usb_cdc.c src/can.c src/lin.c src/main.c)
+  src/startup.c src/system.c src/usb_cdc.c src/can.c src/can_timing.c src/lin.c src/main.c)
 target_link_libraries(buslink.elf PRIVATE bl_protocol)
 target_compile_options(buslink.elf PRIVATE ${CPU_FLAGS} -std=c11 -Wall -Wextra -Wshadow
   -ffunction-sections -fdata-sections -fno-common)
