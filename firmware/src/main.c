@@ -29,12 +29,15 @@ static bool s_bootloader_pending;
 
 static void led(unsigned pin, bool on) { gpio_write(BOARD_LED_PORT, pin, on == BOARD_LED_ACTIVE_HIGH); }
 
-static void send_packet(uint8_t type, uint8_t seq, const uint8_t *payload, uint16_t len, size_t reserve)
+static bool send_packet(uint8_t type, uint8_t seq, const uint8_t *payload, uint16_t len, size_t reserve)
 {
     static uint8_t frame[BL_MAX_FRAME];
     size_t n = bl_frame_build(type, seq, payload, len, frame, sizeof frame);
-    if (!n || usb_cdc_tx_free() < n + reserve || !usb_cdc_write(frame, n))
+    if (!n || usb_cdc_tx_free() < n + reserve || !usb_cdc_write(frame, n)) {
         stats.usb_drop++;
+        return false;
+    }
+    return true;
 }
 
 static void reply(uint8_t seq, uint8_t type, const uint8_t *payload, uint16_t len)
@@ -96,20 +99,19 @@ static void dispatch(const bl_packet_t *pkt)
     uint16_t len = pkt->len;
     uint8_t seq = pkt->seq;
 
-#define NEED(n)                                    \
-    do {                                           \
-        if (len != (n)) {                          \
-            ack_or_nack(seq, BL_NACK_BAD_LENGTH);  \
-            return;                                \
-        }                                          \
-    } while (0)
+    /* Fixed-size commands (incl. ENTER_BOOTLOADER, which must carry no payload) are length-checked
+     * before anything acts on them. */
+    int length_rc = bl_check_command_length(pkt->type, len);
+    if (length_rc) {
+        ack_or_nack(seq, length_rc);
+        return;
+    }
 
     switch (pkt->type) {
     case BL_GET_INFO:
         cmd_get_info(seq);
         return;
     case BL_CAN_OPEN: {
-        NEED(5);
         int rc = can_open(bl_get_u32(p), p[4]);
         ack_or_nack(seq, rc);
         if (!rc)
@@ -117,7 +119,6 @@ static void dispatch(const bl_packet_t *pkt)
         return;
     }
     case BL_CAN_CLOSE:
-        NEED(0);
         can_close();
         ack_or_nack(seq, 0);
         return;
@@ -134,20 +135,16 @@ static void dispatch(const bl_packet_t *pkt)
         return;
     }
     case BL_CAN_FILTER:
-        NEED(10);
         ack_or_nack(seq, can_set_filter(p[0], bl_get_u32(p + 1), bl_get_u32(p + 5), p[9] & BL_CAN_FLAG_EXT));
         return;
     case BL_LIN_OPEN:
-        NEED(5);
         ack_or_nack(seq, lin_open(bl_get_u32(p), p[4]));
         return;
     case BL_LIN_CLOSE:
-        NEED(0);
         lin_close();
         ack_or_nack(seq, 0);
         return;
     case BL_LIN_HEADER:
-        NEED(1);
         ack_or_nack(seq, lin_send_header(p[0]));
         return;
     case BL_LIN_RESPONSE:
@@ -165,22 +162,33 @@ static void dispatch(const bl_packet_t *pkt)
         ack_or_nack(seq, 0);
         return;
     case BL_ENTER_BOOTLOADER:
-        ack_or_nack(seq, 0);
-        s_bootloader_pending = true; /* after the ACK has gone out */
+        s_bootloader_pending = send_packet(BL_ACK, seq, NULL, 0, 0);
         return;
     default:
         ack_or_nack(seq, BL_NACK_UNKNOWN_COMMAND);
         return;
     }
-#undef NEED
 }
 
 static void on_usb_rx(const uint8_t *data, size_t len)
 {
     bl_packet_t pkt;
-    for (size_t i = 0; i < len; i++)
+    for (size_t i = 0; i < len && !s_bootloader_pending; i++)
         if (bl_decoder_feed(&s_decoder, data[i], &pkt))
             dispatch(&pkt);
+}
+
+/* The USB session is gone (bus reset, new configuration, VBUS lost or USB core failure; not on
+ * suspend). Nobody can see events or stop the interfaces any more, so the device goes quiet: CAN and
+ * LIN are closed (LIN TXD recessive, CAN TXD released), published LIN responses are dropped and the
+ * host must open the interfaces again after re-enumeration. */
+static void on_usb_session_end(void)
+{
+    bl_decoder_init(&s_decoder);
+    s_bootloader_pending = false;
+    can_close();
+    lin_close();
+    lin_clear_responses();
 }
 
 /* ------------------------------------------------------------------ event pump */
@@ -244,8 +252,7 @@ static void board_init(void)
     gpio_config(BOARD_LED_PORT, BOARD_LED_ACT_PIN, GPIO_OUT_PP_2M);
     led(BOARD_LED_POWER_PIN, false);
     led(BOARD_LED_ACT_PIN, false);
-    gpio_write(BOARD_LIN_SLP_PORT, BOARD_LIN_SLP_PIN, false);
-    gpio_config(BOARD_LIN_SLP_PORT, BOARD_LIN_SLP_PIN, GPIO_OUT_PP_2M); /* TJA1021 asleep until LIN_OPEN */
+    lin_init(); /* TJA1021 is always awake (SLP_N pulled high): hold LIN TXD recessive */
     gpio_config(BOARD_CAN_PORT, BOARD_CAN_TX_PIN, GPIO_IN_FLOAT);
 
     static const char hex[] = "0123456789ABCDEF";
@@ -258,22 +265,38 @@ static void board_init(void)
 
 int main(void)
 {
-    bool hse_ok = clock_init();
-    timebase_init();
-    board_init();
-    __asm volatile("cpsie i");
+    bool clock_ok = clock_init();
+    board_init(); /* GPIO only: LEDs off, LIN TXD recessive, CAN TXD released */
 
-    if (!hse_ok) { /* no 8 MHz crystal: no USB clock. Fast blink. */
+    if (!clock_ok) {
+        /* Crystal, PLL or clock switch failed: no clock-derived setting is valid.
+         * No time base, USB, CAN or LIN is started and no interrupt source is enabled. Steady indication
+         * without any timing assumption: activity LED on, power LED off. */
+        led(BOARD_LED_POWER_PIN, false);
+        led(BOARD_LED_ACT_PIN, true);
         for (;;) {
-            led(BOARD_LED_POWER_PIN, (time_us() >> 17) & 1u);
         }
     }
 
+    timebase_init();
+    __asm volatile("cpsie i");
+
     bl_decoder_init(&s_decoder);
-    usb_cdc_init(s_serial, on_usb_rx);
+    usb_cdc_init(s_serial, on_usb_rx, on_usb_session_end);
 
     for (;;) {
         usb_cdc_poll();
+        if (s_bootloader_pending) {
+            uint32_t t0 = time_us();
+            while (s_bootloader_pending && !usb_cdc_tx_idle() && time_us() - t0 < 100000u)
+                usb_cdc_poll();
+            if (s_bootloader_pending && usb_cdc_tx_idle()) {
+                can_close();
+                lin_close();
+                reset_to_bootloader();
+            }
+            s_bootloader_pending = false;
+        }
         can_poll();
         lin_poll();
         if (usb_cdc_configured()) {
@@ -289,16 +312,12 @@ int main(void)
         }
 
         uint32_t now = time_us();
+        if (usb_cdc_failed()) { /* USB core timeout: disconnected until reset, both LEDs steady on */
+            led(BOARD_LED_POWER_PIN, true);
+            led(BOARD_LED_ACT_PIN, true);
+            continue;
+        }
         led(BOARD_LED_POWER_PIN, usb_cdc_configured() || ((now >> 19) & 1u)); /* slow blink until enumerated */
         led(BOARD_LED_ACT_PIN, (int32_t)(s_led_act_until - now) > 0);
-
-        if (s_bootloader_pending) {
-            uint32_t t0 = time_us();
-            while (!usb_cdc_tx_idle() && time_us() - t0 < 100000u)
-                usb_cdc_poll();
-            can_close();
-            lin_close();
-            reset_to_bootloader();
-        }
     }
 }

@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "board.h"
+#include "can_timing.h"
 #include "regs.h"
 #include "system.h"
 
@@ -33,31 +34,11 @@ static struct {
 
 /* ------------------------------------------------------------------ bit timing */
 
-/* APB1 = 36 MHz. Searches for an exact prescaler, 18..8 time quanta, sample point ~87.5 %. */
-static bool bit_timing(uint32_t bitrate, uint32_t *btr)
-{
-    for (uint32_t tq = 18; tq >= 8; tq--) {
-        if (PCLK1_HZ % (bitrate * tq))
-            continue;
-        uint32_t prescaler = PCLK1_HZ / (bitrate * tq);
-        if (prescaler < 1 || prescaler > 1024)
-            continue;
-        uint32_t ts2 = (tq + 4) / 8; /* ~12.5 % */
-        if (ts2 < 2)
-            ts2 = 2;
-        uint32_t ts1 = tq - 1 - ts2;
-        if (ts1 > 16 || ts2 > 8)
-            continue;
-        *btr = (prescaler - 1) | ((ts1 - 1) << 16) | ((ts2 - 1) << 20) | (0u << 24); /* SJW 1 */
-        return true;
-    }
-    /* 83.333 kbit/s: 36 MHz / (24 * 18) = 83333.3 */
-    if (bitrate == 83333u) {
-        *btr = (24u - 1) | ((15u - 1) << 16) | ((2u - 1) << 20);
-        return true;
-    }
-    return false;
-}
+/* Bit timing and CAN_OPEN parameter checks live in can_timing.c (no MMIO, tested natively). */
+_Static_assert(CAN_TIMING_BTR_SILM == CAN_BTR_SILM, "CAN_BTR_SILM mismatch");
+_Static_assert(CAN_TIMING_BTR_LBKM == CAN_BTR_LBKM, "CAN_BTR_LBKM mismatch");
+_Static_assert(CAN_TIMING_TSR_RQCP(2) == CAN_TSR_RQCP(2) && CAN_TIMING_TSR_TME(2) == CAN_TSR_TME(2),
+               "CAN_TSR bit mismatch");
 
 /* ------------------------------------------------------------------ filters */
 
@@ -110,19 +91,30 @@ int can_set_filter(uint8_t index, uint32_t id, uint32_t mask, bool extended)
 
 /* ------------------------------------------------------------------ open / close */
 
+static void can_stop(void)
+{
+    nvic_disable(IRQ_CAN1_RX0);
+    nvic_disable(IRQ_CAN1_TX);
+    CAN_IER = 0;
+    CAN_MCR |= CAN_MCR_INRQ;
+    RCC_APB1RSTR |= RCC_APB1ENR_CAN1;
+    RCC_APB1RSTR &= ~RCC_APB1ENR_CAN1;
+    RCC_APB1ENR &= ~RCC_APB1ENR_CAN1;
+    nvic_clear_pending(IRQ_CAN1_RX0);
+    nvic_clear_pending(IRQ_CAN1_TX);
+    gpio_config(BOARD_CAN_PORT, BOARD_CAN_TX_PIN, GPIO_IN_FLOAT); /* MAX3051 TXD idles recessive */
+    c.open = false;
+}
+
 int can_open(uint32_t bitrate, uint8_t mode)
 {
     uint32_t btr;
     if (c.open)
         return BL_NACK_BUSY;
-    if (mode > BL_CAN_SILENT_LOOPBACK || !bit_timing(bitrate, &btr))
-        return BL_NACK_BAD_PARAM;
-    if (mode == BL_CAN_LISTEN_ONLY)
-        btr |= CAN_BTR_SILM;
-    else if (mode == BL_CAN_LOOPBACK)
-        btr |= CAN_BTR_LBKM;
-    else if (mode == BL_CAN_SILENT_LOOPBACK)
-        btr |= CAN_BTR_LBKM | CAN_BTR_SILM;
+    /* Every parameter is validated before any register is touched. */
+    int rc = can_timing_check_open(PCLK1_HZ, bitrate, mode, &btr);
+    if (rc)
+        return rc;
 
     RCC_APB2ENR |= RCC_APB2ENR_AFIO | RCC_APB2ENR_IOPB;
     AFIO_MAPR = (AFIO_MAPR & ~(AFIO_MAPR_CAN1_REMAP_MASK | (7u << 24))) | AFIO_MAPR_CAN1_REMAP_PB8_PB9 |
@@ -137,8 +129,10 @@ int can_open(uint32_t bitrate, uint8_t mode)
 
     CAN_MCR = CAN_MCR_INRQ; /* leave sleep, enter init */
     for (uint32_t t0 = time_us(); !(CAN_MSR & CAN_MSR_INAK);)
-        if (time_us() - t0 > 10000)
+        if (time_us() - t0 > 10000) {
+            can_stop();
             return BL_NACK_BUSY;
+        }
     CAN_MCR = CAN_MCR_INRQ | CAN_MCR_ABOM | CAN_MCR_TXFP; /* auto bus-off recovery, FIFO TX order */
     CAN_BTR = btr;
     apply_filters();
@@ -158,17 +152,8 @@ int can_open(uint32_t bitrate, uint8_t mode)
 
 void can_close(void)
 {
-    if (!c.open)
-        return;
-    nvic_disable(IRQ_CAN1_RX0);
-    nvic_disable(IRQ_CAN1_TX);
-    CAN_IER = 0;
-    CAN_MCR |= CAN_MCR_INRQ;
-    RCC_APB1RSTR |= RCC_APB1ENR_CAN1;
-    RCC_APB1RSTR &= ~RCC_APB1ENR_CAN1;
-    RCC_APB1ENR &= ~RCC_APB1ENR_CAN1;
-    gpio_config(BOARD_CAN_PORT, BOARD_CAN_TX_PIN, GPIO_IN_FLOAT); /* MAX3051 TXD idles recessive */
-    c.open = false;
+    if (c.open)
+        can_stop();
 }
 
 bool can_is_open(void) { return c.open; }
@@ -188,8 +173,9 @@ int can_send(const bl_can_frame_t *frame)
 static void fill_mailboxes(void)
 {
     while (c.txq_tail != c.txq_head) {
-        uint32_t tsr = CAN_TSR;
-        int m = (tsr & CAN_TSR_TME(0)) ? 0 : (tsr & CAN_TSR_TME(1)) ? 1 : (tsr & CAN_TSR_TME(2)) ? 2 : -1;
+        /* A mailbox whose completion (RQCP) the TX ISR has not consumed yet is not reused: the ISR
+         * still reads c.in_mailbox[m] for the CAN_TX_DONE event of the previous frame. */
+        int m = can_tx_free_mailbox(CAN_TSR);
         if (m < 0)
             return;
         const bl_can_frame_t *f = &c.txq[c.txq_tail & (TXQ_SIZE - 1)];

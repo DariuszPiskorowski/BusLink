@@ -11,6 +11,7 @@
 #define SCB_VTOR REG32(0xE000ED08u)
 #define NVIC_ISER(n) REG32(0xE000E100u + 4u * (n))
 #define NVIC_ICER(n) REG32(0xE000E180u + 4u * (n))
+#define NVIC_ICPR(n) REG32(0xE000E280u + 4u * (n))
 
 /* ---- RCC */
 #define RCC_BASE 0x40021000u
@@ -148,6 +149,7 @@
 #define OTG_BASE 0x50000000u
 #define OTG(off) REG32(OTG_BASE + (off))
 #define OTG_GOTGCTL OTG(0x000)
+#define OTG_GOTGINT OTG(0x004)
 #define OTG_GAHBCFG OTG(0x008)
 #define OTG_GUSBCFG OTG(0x00C)
 #define OTG_GRSTCTL OTG(0x010)
@@ -181,7 +183,10 @@
 #define GUSBCFG_PHYSEL (1u << 6)
 #define GUSBCFG_TRDT(x) ((uint32_t)(x) << 10)
 #define GUSBCFG_FDMOD (1u << 30)
+#define GINTSTS_OTGINT (1u << 2)
 #define GINTSTS_RXFLVL (1u << 4)
+#define GOTGCTL_BSVLD (1u << 19) /* B-session valid */
+#define GOTGINT_SEDET (1u << 2) /* session end: VBUS below B-session valid */
 #define GINTSTS_USBSUSP (1u << 11)
 #define GINTSTS_USBRST (1u << 12)
 #define GINTSTS_ENUMDNE (1u << 13)
@@ -215,6 +220,7 @@
 
 static inline void nvic_enable(int irq) { NVIC_ISER(irq >> 5) = 1u << (irq & 31); }
 static inline void nvic_disable(int irq) { NVIC_ICER(irq >> 5) = 1u << (irq & 31); }
+static inline void nvic_clear_pending(int irq) { NVIC_ICPR(irq >> 5) = 1u << (irq & 31); }
 
 static inline uint32_t irq_save(void)
 {

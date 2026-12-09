@@ -20,4 +20,10 @@ if(NOT CMAKE_CROSSCOMPILING)
   target_link_libraries(test_proto PRIVATE bl_protocol)
   enable_testing()
   add_test(NAME protocol_vectors COMMAND test_proto)
+
+  # Production CAN_OPEN gating (firmware/src/can_timing.c, no MMIO) and fixed-length command checks.
+  add_executable(test_can_open test/test_can_open.c ${CMAKE_CURRENT_SOURCE_DIR}/../src/can_timing.c)
+  target_link_libraries(test_can_open PRIVATE bl_protocol)
+  target_compile_options(test_can_open PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME can_open_gating COMMAND test_can_open)
 endif()

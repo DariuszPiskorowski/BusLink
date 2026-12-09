@@ -105,7 +105,8 @@ ELF. The findings below come from that ELF:
   toolchain for Windows (MSYS2 UCRT64 style); the exact distribution package
   was not independently verified.
 - The string `BusLink CH-OBD.M02` is BusLink's own board identifier
-  (`BOARD_NAME` in `firmware/src/board.h`).
+  (`BOARD_NAME` in `firmware/src/board.h` at that time; current firmware reports
+  `CanLinBus_01`).
 - Linked third-party objects:
 
 | Source file (from DWARF) | Symbols | Licence of that exact file |

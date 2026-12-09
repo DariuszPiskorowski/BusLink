@@ -18,12 +18,14 @@ typedef struct {
     uint8_t data[8];
 } lin_event_t;
 
+void lin_init(void);                       /* boot: TXD pin recessive, USART1 off */
 int lin_open(uint32_t baud, uint8_t role); /* 0 or BL_NACK_* */
 void lin_close(void);
 bool lin_is_open(void);
 uint8_t lin_role(void);
 int lin_send_header(uint8_t id);
 int lin_set_response(uint8_t id, const uint8_t *data, uint8_t len, uint8_t checksum_type);
+void lin_clear_responses(void); /* forget every published response (USB session ended) */
 
 void lin_poll(void); /* response timeouts */
 bool lin_pop_event(lin_event_t *ev);
