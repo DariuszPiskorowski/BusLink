@@ -56,9 +56,9 @@ jobs:
           cmake -S firmware -B build/fw -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/firmware/cmake/arm-none-eabi.cmake" \
             -DCMAKE_BUILD_TYPE=MinSizeRel
-          compiler=$(sed -n 's/^CMAKE_C_COMPILER:[A-Z]*=//p' build/fw/CMakeCache.txt)
-          echo "CMAKE_C_COMPILER=$compiler"
-          test "$(readlink -f "$(command -v "$compiler")")" = "$(readlink -f "$(command -v arm-none-eabi-gcc)")"
+          # The toolchain file sets the compiler; CMake records the resolved path in
+          # CMakeFiles/<version>/CMakeCCompiler.cmake (not necessarily in CMakeCache.txt).
+          python tools/ci/check_cmake_compiler.py build/fw --expect "$(command -v arm-none-eabi-gcc)" --id GNU
       - name: Build ELF, BIN and HEX
         run: cmake --build build/fw --verbose
       - name: Size and ELF headers
