@@ -7,10 +7,15 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
 
 from ..protocol import CanFrame
+from ..socketcan import CanFdFrame
 
 TX_COLOR = QColor("#7cc4ff")
 CHANGED_BG = QColor("#5a4a1a")
 HIGHLIGHT_S = 0.4
+
+
+def _frame_key(frame: CanFrame, tx: bool) -> tuple:
+    return frame.extended, frame.id, tx, isinstance(frame, CanFdFrame)
 
 
 class _Row:
@@ -88,7 +93,7 @@ class TraceModel(QAbstractTableModel):
     def _add_fixed(self, items) -> None:
         touched: set[int] = set()
         for frame, tx in items:
-            key = (frame.extended, frame.id, tx)
+            key = _frame_key(frame, tx)
             idx = self._keys.get(key)
             if idx is None:
                 row = _Row(frame.timestamp_us, tx, frame)
@@ -112,7 +117,7 @@ class TraceModel(QAbstractTableModel):
                                   self.index(max(touched), self.columnCount() - 1))
 
     def _insert_pos(self, key) -> int:
-        keys = [(r.frame.extended, r.frame.id, r.tx) for r in self._rows]
+        keys = [_frame_key(r.frame, r.tx) for r in self._rows]
         lo, hi = 0, len(keys)
         while lo < hi:
             mid = (lo + hi) // 2
@@ -123,7 +128,7 @@ class TraceModel(QAbstractTableModel):
         return lo
 
     def _reindex(self) -> None:
-        self._keys = {(r.frame.extended, r.frame.id, r.tx): i for i, r in enumerate(self._rows)}
+        self._keys = {_frame_key(r.frame, r.tx): i for i, r in enumerate(self._rows)}
 
     # ------------------------------------------------------------ Qt model
 
@@ -149,7 +154,8 @@ class TraceModel(QAbstractTableModel):
             if col == 0:
                 return f"{(row.ts_us - (self._t0 or 0)) / 1e6:.6f}"
             if col == 1:
-                return "TX" if row.tx else "RX"
+                direction = "TX" if row.tx else "RX"
+                return f"{direction} FD" if isinstance(f, CanFdFrame) else direction
             if col == 2:
                 return f"{f.id:08X}" if f.extended else f"{f.id:03X}"
             if col == 3:

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QPushButton, QTableWidg
 
 from ..device import Device, DeviceError
 from ..protocol import CanFrame
+from ..socketcan import CanFdFrame, SocketCanDevice
 
 
 class SenderThread(QThread):
@@ -19,13 +20,16 @@ class SenderThread(QThread):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._queue: queue.Queue[CanFrame] = queue.Queue(maxsize=1000)
+        self._queue: queue.Queue[tuple[Device | SocketCanDevice, CanFrame]] = queue.Queue(maxsize=1000)
         self._running = True
-        self.device: Device | None = None
+        self.device: Device | SocketCanDevice | None = None
 
     def submit(self, frame: CanFrame) -> bool:
+        dev = self.device
+        if dev is None:
+            return False
         try:
-            self._queue.put_nowait(frame)
+            self._queue.put_nowait((dev, frame))
             return True
         except queue.Full:
             return False
@@ -33,11 +37,10 @@ class SenderThread(QThread):
     def run(self) -> None:
         while self._running:
             try:
-                frame = self._queue.get(timeout=0.1)
+                dev, frame = self._queue.get(timeout=0.1)
             except queue.Empty:
                 continue
-            dev = self.device
-            if dev is None:
+            if dev is not self.device:
                 continue
             try:
                 dev.send(frame)
@@ -89,6 +92,7 @@ class TransmitPanel(QWidget):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         self.enabled_for_sending = False
+        self.fd = False
 
     # ------------------------------------------------------------ rows
 
@@ -135,6 +139,8 @@ class TransmitPanel(QWidget):
         rtr = self.table.item(r, COL_RTR).checkState() == Qt.CheckState.Checked
         text = self.table.item(r, COL_DATA).text().replace(" ", "").replace(".", "")
         data = bytes.fromhex(text)
+        if self.fd:
+            return CanFdFrame(can_id, data, ext, remote=rtr)
         if rtr:
             return CanFrame(can_id, extended=ext, remote=True, dlc=len(data))
         return CanFrame(can_id, data, ext)

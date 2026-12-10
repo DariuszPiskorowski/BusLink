@@ -6,7 +6,7 @@ import collections
 import sys
 import time
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QHeaderView,
                                QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabWidget,
@@ -16,6 +16,7 @@ from .. import __version__
 from .. import protocol as p
 from ..device import Device, DeviceError
 from ..logfile import open_writer
+from ..socketcan import URL_PREFIX, SocketCanDevice, available_channels
 from ..transport import SIM_URL, list_ports
 from .lin import LinPanel
 from .theme import ACCENT, apply_theme, mono_font
@@ -32,12 +33,44 @@ def _fmt_bitrate(b: int) -> str:
     return f"{b / 1e6:g} Mbit/s" if b >= 1_000_000 else f"{b / 1000:g} kbit/s"
 
 
+class SocketCanConnectThread(QThread):
+    """Complete the link transaction before handing a session to the GUI."""
+
+    def __init__(self, url: str, bitrate: int, fd: bool, parent) -> None:
+        super().__init__(parent)
+        self.url = url
+        self.bitrate = bitrate
+        self.fd = fd
+        self.device: SocketCanDevice | None = None
+        self.error = ""
+        self.inbox: collections.deque = collections.deque()
+
+    def run(self) -> None:
+        dev = None
+        try:
+            if self.isInterruptionRequested():
+                return
+            dev = SocketCanDevice(self.url[len(URL_PREFIX):], fd=self.fd)
+            dev.add_listener(self.inbox.append)
+            dev.can_open(self.bitrate, cancelled=self.isInterruptionRequested)
+            if not self.isInterruptionRequested():
+                self.device = dev
+                return
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+        if dev is not None:
+            dev.close()
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"BusLink {__version__}")
         self.resize(1200, 760)
-        self.device: Device | None = None
+        self.device: Device | SocketCanDevice | None = None
+        self._socketcan_connect: SocketCanConnectThread | None = None
+        self._connect_cancelled = False
+        self._close_pending = False
         self._inbox: collections.deque = collections.deque()
         self._log_fh = None
         self._log_writer = None
@@ -68,7 +101,7 @@ class MainWindow(QMainWindow):
         self.port = QComboBox()
         self.port.setMinimumWidth(230)
         self.port.setEditable(True)
-        refresh = QPushButton("↻")
+        refresh = self.refresh_btn = QPushButton("↻")
         refresh.setToolTip("Refresh port list")
         refresh.clicked.connect(self.refresh_ports)
         self.bitrate = QComboBox()
@@ -78,16 +111,22 @@ class MainWindow(QMainWindow):
         self.mode = QComboBox()
         for name, mode in MODES:
             self.mode.addItem(name, mode)
+        self.interface = QComboBox()
+        self.interface.addItem("CAN", False)
+        self.interface.addItem("CAN FD", True)
         self.connect_btn = QPushButton("Connect")
         self.connect_btn.setObjectName("connect")
         self.connect_btn.setCheckable(True)
         self.connect_btn.toggled.connect(self._toggle_connection)
 
-        for label, w in (("Port", self.port), (None, refresh), ("Bit rate", self.bitrate),
-                         ("Mode", self.mode), (None, self.connect_btn)):
+        for label, w in (("Port", self.port), (None, refresh), ("Interface", self.interface),
+                         ("Bit rate", self.bitrate), ("Mode", self.mode), (None, self.connect_btn)):
             if label:
-                tb.addWidget(QLabel(label))
-            tb.addWidget(w)
+                label_action = tb.addWidget(QLabel(label))
+            action = tb.addWidget(w)
+            if w is self.interface:
+                self._interface_actions = (label_action, action)
+        self.port.currentTextChanged.connect(self._update_interface_controls)
         tb.addSeparator()
 
         self.fixed_btn = QPushButton("Fixed view")
@@ -148,7 +187,7 @@ class MainWindow(QMainWindow):
 
     def _size_columns(self) -> None:
         hdr = self.trace_view.horizontalHeader()
-        widths = (110, 40, 90, 40, 260, 70, 80)
+        widths = (110, 60, 90, 40, 260, 70, 80)
         for col in range(self.trace.columnCount()):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.trace_view.setColumnWidth(col, widths[col])
@@ -164,6 +203,9 @@ class MainWindow(QMainWindow):
         self.st_problem.setStyleSheet("color: #f85149;")
         for w in (self.st_device, self.st_state, self.st_rate, self.st_counts):
             sb.addWidget(w)
+        self.st_interface = QLabel("● Interface connected")
+        self.st_interface.hide()
+        sb.addPermanentWidget(self.st_interface)
         sb.addPermanentWidget(self.st_problem)
 
     # ------------------------------------------------------------ connection
@@ -179,8 +221,12 @@ class MainWindow(QMainWindow):
                 label += "  ★"
                 preferred = preferred or self.port.count()
             self.port.addItem(label, info.device)
+        for channel in available_channels():
+            self.port.addItem(f"{channel} — SocketCAN", URL_PREFIX + channel)
         idx = self.port.findData(current)
         self.port.setCurrentIndex(idx if idx >= 0 else preferred)
+        if idx < 0 and current.startswith(URL_PREFIX):
+            self.port.setEditText(current)
 
     def _port_url(self) -> str:
         data = self.port.currentData()
@@ -192,14 +238,29 @@ class MainWindow(QMainWindow):
     def _toggle_connection(self, on: bool) -> None:
         if on and self.device is None:
             self.connect_device()
-        elif not on and self.device is not None:
+        elif not on and (self.device is not None or self._socketcan_connect is not None):
             self.disconnect_device()
 
     def connect_device(self) -> None:
+        if self._close_pending or self.device is not None or self._socketcan_connect is not None:
+            return
         url = self._port_url()
+        if url.startswith(URL_PREFIX):
+            self._drain()
+            worker = SocketCanConnectThread(url, self.bitrate.currentData(),
+                                            self.interface.currentData(), self)
+            self._socketcan_connect = worker
+            self._connect_cancelled = False
+            worker.finished.connect(self._finish_socketcan_connection)
+            self.st_device.setText("Connecting…")
+            self._set_connected(False)
+            worker.start()
+            return
+
         dev = None
         try:
-            dev = Device(url).open()
+            dev = Device(url)
+            dev.open()
             dev.add_listener(self._inbox.append)
             dev.can_open(self.bitrate.currentData(), self.mode.currentData())
         except (DeviceError, OSError, ValueError) as exc:
@@ -208,24 +269,64 @@ class MainWindow(QMainWindow):
                     dev.close()
                 except Exception:
                     pass
-            QMessageBox.warning(self, "BusLink", f"Cannot connect to {url}:\n{exc}")
-            self.connect_btn.setChecked(False)
+            self._connection_error(url, str(exc))
             return
+        self._accept_connection(dev)
+
+    def _finish_socketcan_connection(self) -> None:
+        worker, self._socketcan_connect = self._socketcan_connect, None
+        dev = worker.device
+        worker.deleteLater()
+        if self._connect_cancelled:
+            if dev is not None:
+                dev.close()
+            self.st_device.setText("Not connected")
+            self._set_connected(False)
+            if worker.error and not self._close_pending:
+                self.show_problem(worker.error)
+        elif dev is not None and dev.connected:
+            self._inbox = worker.inbox
+            self._accept_connection(dev)
+        else:
+            error = worker.error
+            if dev is not None:
+                error = dev.problem
+                dev.close()
+            self._connection_error(worker.url, error or "SocketCAN disconnected during setup")
+        if self._close_pending:
+            QTimer.singleShot(0, self.close)
+
+    def _connection_error(self, url: str, error: str) -> None:
+        self.st_device.setText("Not connected")
+        self._set_connected(False)
+        QMessageBox.warning(self, "BusLink", f"Cannot connect to {url}:\n{error}")
+
+    def _accept_connection(self, dev: Device | SocketCanDevice) -> None:
         self.device = dev
         self.sender.device = dev
-        self.lin.set_device(dev)
-        info = dev.info
-        self.st_device.setText(f"{info.name} · fw {info.firmware_str} · "
-                               f"{_fmt_bitrate(self.bitrate.currentData())} · {self.mode.currentText()}")
+        rate = _fmt_bitrate(self.bitrate.currentData())
+        if isinstance(dev, SocketCanDevice):
+            self.st_device.setText(f"{dev.channel} · {self.interface.currentText()} · {rate}")
+        else:
+            self.lin.set_device(dev)
+            info = dev.info
+            self.st_device.setText(f"{info.name} · fw {info.firmware_str} · "
+                                   f"{rate} · {self.mode.currentText()}")
         self._set_connected(True)
 
     def disconnect_device(self) -> None:
+        if self._socketcan_connect is not None:
+            self._connect_cancelled = True
+            self._socketcan_connect.requestInterruption()
+            self.st_device.setText("Cancelling connection…")
+            self._set_connected(False)
+            return
         dev, self.device = self.device, None
         self.sender.device = None
         self.lin.set_device(None)
         if dev is not None:
             dev.remove_listener(self._inbox.append)
-            for fn in (dev.can_close, dev.close):
+            for fn in ((dev.can_close, dev.close) if isinstance(dev, Device) else (dev.close,)):
                 try:
                     fn()
                 except Exception:
@@ -235,13 +336,30 @@ class MainWindow(QMainWindow):
         self._set_connected(False)
 
     def _set_connected(self, connected: bool) -> None:
+        pending = self._socketcan_connect is not None
+        can_disconnect = connected or (pending and not self._connect_cancelled)
         self.connect_btn.blockSignals(True)
-        self.connect_btn.setChecked(connected)
-        self.connect_btn.setText("Disconnect" if connected else "Connect")
+        self.connect_btn.setChecked(can_disconnect)
+        self.connect_btn.setText("Disconnect" if can_disconnect else "Connect")
+        self.connect_btn.setEnabled(not pending or can_disconnect)
         self.connect_btn.blockSignals(False)
-        for w in (self.port, self.bitrate, self.mode):
-            w.setEnabled(not connected)
+        for w in (self.port, self.bitrate):
+            w.setEnabled(not connected and not pending)
+        self.refresh_btn.setEnabled(not pending)
         self.transmit.enabled_for_sending = connected
+        self.transmit.fd = isinstance(self.device, SocketCanDevice) and self.device.fd
+        self._update_interface_controls()
+
+    def _update_interface_controls(self) -> None:
+        native = self._port_url().startswith(URL_PREFIX)
+        for action in self._interface_actions:
+            action.setVisible(native)
+        idle = self.device is None and self._socketcan_connect is None
+        self.mode.setEnabled(idle and not native)
+        self.interface.setEnabled(idle)
+        self.st_interface.setVisible(native)
+        active = isinstance(self.device, SocketCanDevice) and self.device.connected
+        self.st_interface.setStyleSheet("color: #2ea043;" if active else "color: #8b949e;")
 
     def _submit_frame(self, frame: p.CanFrame) -> None:
         if not self.sender.submit(frame):
@@ -262,7 +380,8 @@ class MainWindow(QMainWindow):
             self.stop_log()
 
     def start_log(self, path: str) -> None:
-        self._log_fh, self._log_writer = open_writer(path)
+        channel = self.device.channel if isinstance(self.device, SocketCanDevice) else "can0"
+        self._log_fh, self._log_writer = open_writer(path, channel)
         self.log_btn.setText("Recording ●")
 
     def stop_log(self) -> None:
@@ -274,6 +393,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ event pump
 
     def _drain(self) -> None:
+        if isinstance(self.device, SocketCanDevice) and not self.device.connected:
+            problem = self.device.problem
+            self.disconnect_device()
+            if problem:
+                self.show_problem(problem)
         frames, lin_events = [], []
         status = None
         inbox = self._inbox
@@ -325,6 +449,11 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(6000, lambda: self.st_problem.text() == text and self.st_problem.setText(""))
 
     def closeEvent(self, event) -> None:
+        if self._socketcan_connect is not None:
+            self._close_pending = True
+            self.disconnect_device()
+            event.ignore()
+            return
         self.stop_log()
         self.disconnect_device()
         self.sender.stop()
@@ -333,7 +462,7 @@ class MainWindow(QMainWindow):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="buslink-gui")
-    ap.add_argument("--port", help="serial port or sim:// to select at start")
+    ap.add_argument("--port", help="serial port, sim:// or socketcan://can0 to select at start")
     ap.add_argument("--connect", action="store_true", help="connect immediately")
     args, qt_args = ap.parse_known_args(argv)
     app = QApplication([sys.argv[0], *qt_args])
