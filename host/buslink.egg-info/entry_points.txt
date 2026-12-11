@@ -1,0 +1,5 @@
+[console_scripts]
+buslink = buslink.cli:main
+
+[gui_scripts]
+buslink-gui = buslink.gui.app:main

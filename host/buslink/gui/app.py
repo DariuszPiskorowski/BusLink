@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import argparse
 import collections
+import re
 import sys
 import time
 
-from PySide6.QtCore import Qt, QThread, QTimer
+from PySide6.QtCore import QPersistentModelIndex, Qt, QThread, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QHeaderView,
-                               QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabWidget,
-                               QTableView, QToolBar, QVBoxLayout, QWidget)
+                               QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter,
+                               QTabWidget, QTableView, QToolBar, QVBoxLayout, QWidget)
 
 from .. import __version__
 from .. import protocol as p
@@ -20,7 +21,7 @@ from ..socketcan import URL_PREFIX, SocketCanDevice, available_channels
 from ..transport import SIM_URL, list_ports
 from .lin import LinPanel
 from .theme import ACCENT, apply_theme, mono_font
-from .trace import TraceModel
+from .trace import DATA_COLUMN, TraceDataDelegate, TraceFilter, TraceModel
 from .transmit import SenderThread, TransmitPanel
 
 MODES = (("Normal", p.CanMode.NORMAL), ("Listen only", p.CanMode.LISTEN_ONLY),
@@ -150,15 +151,17 @@ class MainWindow(QMainWindow):
 
     def _build_central(self) -> None:
         self.trace = TraceModel()
+        self.trace_filter = TraceFilter(self.trace, self)
         self.trace_view = QTableView()
-        self.trace_view.setModel(self.trace)
+        self.trace_view.setModel(self.trace_filter)
+        self.trace_view.setItemDelegateForColumn(DATA_COLUMN, TraceDataDelegate(self.trace_view))
         self.trace_view.setFont(mono_font())
         self.trace_view.verticalHeader().setVisible(False)
         self.trace_view.verticalHeader().setDefaultSectionSize(22)
         self.trace_view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.trace_view.setAlternatingRowColors(True)
         self.trace_view.horizontalHeader().setStretchLastSection(True)
-        self.trace.modelReset.connect(self._size_columns)
+        self.trace_filter.modelReset.connect(self._size_columns)
         self._size_columns()
 
         self.transmit = TransmitPanel()
@@ -168,7 +171,26 @@ class MainWindow(QMainWindow):
         self.transmit.add_row("18DAF110", "02 10 03 00 00 00 00 00", 1000, extended=True)
 
         split = QSplitter(Qt.Orientation.Vertical)
-        split.addWidget(self.trace_view)
+        trace_panel = QWidget()
+        trace_layout = QVBoxLayout(trace_panel)
+        trace_layout.setContentsMargins(0, 0, 0, 0)
+        controls = QToolBar()
+        self.filter_id = QLineEdit()
+        self.filter_id.setMaximumWidth(110)
+        self.filter_id.setPlaceholderText("All IDs")
+        filter_label = QLabel("&Filter ID")
+        filter_label.setBuddy(self.filter_id)
+        self.filter_id.textChanged.connect(self._set_trace_filter)
+        self._set_trace_filter("")
+        controls.addWidget(filter_label)
+        controls.addWidget(self.filter_id)
+        self.color_changes = QPushButton("Color changes")
+        self.color_changes.setCheckable(True)
+        self.color_changes.toggled.connect(self.trace.set_color_changes)
+        controls.addWidget(self.color_changes)
+        trace_layout.addWidget(controls)
+        trace_layout.addWidget(self.trace_view)
+        split.addWidget(trace_panel)
         split.addWidget(self.transmit)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 1)
@@ -184,6 +206,19 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(6, 0, 6, 0)
         layout.addWidget(tabs)
         self.setCentralWidget(container)
+
+    def _set_trace_filter(self, text: str) -> None:
+        text = text.strip()
+        can_id = None
+        if re.fullmatch(r"(?:0x)?[0-9a-f]{1,8}", text, re.IGNORECASE):
+            can_id = int(text, 16)
+        invalid = bool(text) and (can_id is None or can_id > 0x1FFFFFFF)
+        self.filter_id.setStyleSheet("border: 1px solid #f85149;" if invalid else "")
+        self.filter_id.setToolTip(
+            "Enter a hexadecimal CAN ID from 0 to 1FFFFFFF, or leave empty for all IDs."
+            if not invalid else "Invalid CAN ID. The previous filter is still active.")
+        if not invalid:
+            self.trace_filter.set_can_id(can_id)
 
     def _size_columns(self) -> None:
         hdr = self.trace_view.horizontalHeader()
@@ -419,9 +454,13 @@ class MainWindow(QMainWindow):
                 self._log_writer.write(frame, tx)
         if frames and not self.pause_btn.isChecked():
             view = self.trace_view.verticalScrollBar()
-            at_bottom = view.value() >= view.maximum() - 2
+            last_row = None
+            if not self.trace.fixed and view.value() >= view.maximum() - 2:
+                last_row = QPersistentModelIndex(
+                    self.trace_filter.index(self.trace_filter.rowCount() - 1, 0))
             self.trace.add_frames(frames)
-            if at_bottom and not self.trace.fixed:
+            visible_rows = self.trace_filter.rowCount()
+            if visible_rows and last_row is not None and last_row.row() != visible_rows - 1:
                 self.trace_view.scrollToBottom()
         self.trace.refresh_highlights()
         self.lin.add_events(lin_events)
