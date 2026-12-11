@@ -468,6 +468,7 @@ class MainWindow(QMainWindow):
             info = dev.info
             self.st_device.setText(f"{info.name} · fw {info.firmware_str} · "
                                    f"{rate} · {self.mode.currentText()}")
+        self.discovery.start_capture_session(self._trace_channel.removeprefix(URL_PREFIX))
         self._set_connected(True)
 
     def disconnect_device(self) -> None:

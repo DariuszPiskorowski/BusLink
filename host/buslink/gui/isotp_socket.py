@@ -44,3 +44,55 @@ class IsoTpSocket:
 
     def close(self) -> None:
         self.socket.close()
+
+
+class IsoTpReceiver:
+    """Reassemble normal-addressing traffic already present on the bus."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.sequence = 1
+        self.payload = bytearray()
+
+    def feed(self, data: bytes, fd: bool) -> bytes | None:
+        if not data:
+            raise ValueError("Empty ISO-TP frame")
+        kind, nibble = divmod(data[0], 16)
+        if kind == 3:
+            return None
+        if kind == 0:
+            self.total = 0
+            self.payload.clear()
+            length, offset = nibble, 1
+            if fd and len(data) > 8:
+                if nibble or len(data) < 2:
+                    raise ValueError("Invalid CAN FD single-frame header")
+                length, offset = data[1], 2
+            if not 0 < length <= len(data) - offset:
+                raise ValueError("Invalid single-frame length")
+            return data[offset:offset + length]
+        if kind == 1:
+            if len(data) < 2:
+                raise ValueError("Incomplete first-frame header")
+            length = (nibble << 8) | data[1]
+            offset = 2
+            if length == 0:
+                if len(data) < 7:
+                    raise ValueError("Incomplete extended length")
+                length, offset = int.from_bytes(data[2:6], "big"), 6
+            if not len(data) - offset < length <= MAX_PDU:
+                raise ValueError("Invalid or oversized first-frame length")
+            self.total, self.sequence = length, 1
+            self.payload = bytearray(data[offset:])
+            return None
+        if kind != 2 or not self.total or nibble != self.sequence or len(data) < 2:
+            raise ValueError("Unexpected ISO-TP frame or sequence number")
+        self.sequence = (self.sequence + 1) & 0xF
+        remaining = self.total - len(self.payload)
+        self.payload.extend(data[1:1 + remaining])
+        if len(self.payload) < self.total:
+            return None
+        result = bytes(self.payload)
+        self.payload.clear()
+        self.total = 0
+        return result

@@ -5,19 +5,21 @@ import csv
 import re
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from html import escape
+from pathlib import Path
 from threading import Event
 from typing import Callable
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QStandardPaths, Qt, Signal
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QTableView,
                                QVBoxLayout, QWidget)
 
 from ..protocol import CanFrame
 from ..socketcan import CanFdFrame
-from .isotp_socket import IsoTpSocket, MAX_PDU
+from .did_library import DiagnosticAddress, confirmed_did, read_candump, save_library
+from .isotp_socket import IsoTpReceiver, IsoTpSocket, MAX_PDU
 from .theme import mono_font
 from .trace import ASCII_TRANSLATION, format_decimal
 
@@ -39,58 +41,6 @@ def format_payload(payload: bytes, column: int) -> str:
     return payload.translate(ASCII_TRANSLATION).decode("ascii")
 
 
-class IsoTpReceiver:
-    """Reassemble normal-addressing traffic already present on the bus."""
-
-    def __init__(self) -> None:
-        self.total = 0
-        self.sequence = 1
-        self.payload = bytearray()
-
-    def feed(self, data: bytes, fd: bool) -> bytes | None:
-        if not data:
-            raise ValueError("Empty ISO-TP frame")
-        kind, nibble = divmod(data[0], 16)
-        if kind == 3:
-            return None
-        if kind == 0:
-            self.total = 0
-            self.payload.clear()
-            length, offset = nibble, 1
-            if fd and len(data) > 8:
-                if nibble or len(data) < 2:
-                    raise ValueError("Invalid CAN FD single-frame header")
-                length, offset = data[1], 2
-            if not 0 < length <= len(data) - offset:
-                raise ValueError("Invalid single-frame length")
-            return data[offset:offset + length]
-        if kind == 1:
-            if len(data) < 2:
-                raise ValueError("Incomplete first-frame header")
-            length = (nibble << 8) | data[1]
-            offset = 2
-            if length == 0:
-                if len(data) < 7:
-                    raise ValueError("Incomplete extended length")
-                length, offset = int.from_bytes(data[2:6], "big"), 6
-            if not len(data) - offset < length <= MAX_PDU:
-                raise ValueError("Invalid or oversized first-frame length")
-            self.total, self.sequence = length, 1
-            self.payload = bytearray(data[offset:])
-            return None
-        if kind != 2 or not self.total or nibble != self.sequence or len(data) < 2:
-            raise ValueError("Unexpected ISO-TP frame or sequence number")
-        self.sequence = (self.sequence + 1) & 0xF
-        remaining = self.total - len(self.payload)
-        self.payload.extend(data[1:1 + remaining])
-        if len(self.payload) < self.total:
-            return None
-        result = bytes(self.payload)
-        self.payload.clear()
-        self.total = 0
-        return result
-
-
 @dataclass(frozen=True)
 class Result:
     request: bytes
@@ -101,6 +51,7 @@ class Result:
     description: str = ""
     raw_tx: tuple[bytes, ...] = ()
     raw_rx: tuple[bytes, ...] = ()
+    source: tuple[int, DiagnosticAddress] | None = None
 
     @property
     def tester_present(self) -> bool:
@@ -259,6 +210,8 @@ class DiscoveryPanel(QWidget):
         self._submit = submit
         self._can_read = can_read
         self._channel: str | None = None
+        self._capture_channel = ""
+        self._capture_session = 0
         self._socket: IsoTpSocket | None = None
         self._session_address: tuple[int, int, bool] | None = None
         self._tester_due = 0.0
@@ -303,12 +256,16 @@ class DiscoveryPanel(QWidget):
         self.pause_button = QPushButton("Pause")
         self.stop_button = QPushButton("Stop")
         export = QPushButton("Export CSV")
+        save_dids = QPushButton("Save DID library")
+        import_dids = QPushButton("Import candump")
         self.start_button.clicked.connect(self.start)
         self.pause_button.clicked.connect(self.toggle_pause)
         self.read_button.clicked.connect(self.read_once)
         self.mode.currentIndexChanged.connect(self._change_mode)
         self.stop_button.clicked.connect(lambda: self.stop())
         export.clicked.connect(self.export)
+        save_dids.clicked.connect(self._save_observed_dids)
+        import_dids.clicked.connect(self._import_dids)
         self.summary = QLabel()
         self.message = QLabel("Receive-only observation of existing traffic")
         self.model = ResultsModel(self)
@@ -344,7 +301,7 @@ class DiscoveryPanel(QWidget):
         read_layout.addStretch()
         layout.addWidget(self.read_controls)
         actions = QHBoxLayout()
-        for widget in (self.start_button, self.pause_button, self.stop_button, self.negative_check, self.mask, export):
+        for widget in (self.start_button, self.pause_button, self.stop_button, self.negative_check, self.mask, export, save_dids, import_dids):
             actions.addWidget(widget)
         actions.addStretch()
         layout.addLayout(actions)
@@ -376,6 +333,14 @@ class DiscoveryPanel(QWidget):
         self.model.set_masked(masked)
         self.filtered.invalidate()
         self.mask_changed.emit(masked)
+
+    def start_capture_session(self, channel: str) -> None:
+        self._capture_channel = channel
+        self._capture_session += 1
+        self._reset_transaction()
+
+    def _capture_source(self, tx_id: int, rx_id: int, extended: bool) -> tuple[int, DiagnosticAddress]:
+        return self._capture_session, DiagnosticAddress(self._capture_channel, tx_id, rx_id, extended)
 
     def set_read_connection(self, frame_type: type[CanFrame] | None,
                             channel: str | None = None) -> None:
@@ -596,7 +561,8 @@ class DiscoveryPanel(QWidget):
                 if self.pending != TESTER_PRESENT:
                     self.positive += 1
                 results.append(Result(self.pending, payload, can_id, "Positive", timestamp,
-                                      raw_tx=self._passive_raw_tx, raw_rx=raw))
+                                      raw_tx=self._passive_raw_tx, raw_rx=raw,
+                                      source=self._capture_source(self.tx_id, self.rx_id, self.is_extended)))
                 self.pending = b""
             elif len(payload) == 3 and payload[:2] == bytes((0x7F, self.pending[0])):
                 nrc = payload[2]
@@ -736,8 +702,9 @@ class DiscoveryPanel(QWidget):
         if positive:
             if not tester:
                 self.positive += 1
-            self.model.append([read.result(payload, "Positive", timestamp,
-                                           self._dtc_summary(read.request, payload))])
+            result = read.result(payload, "Positive", timestamp, self._dtc_summary(read.request, payload))
+            self.model.append([replace(result, source=self._capture_source(read.tx_id, read.rx_id,
+                                                                            read.extended))])
             self._finish_manual(f"{self._send_message} · positive response", keep=True)
             return True
         if len(payload) == 3 and payload[:2] == bytes((0x7F, read.request[0])):
@@ -793,6 +760,58 @@ class DiscoveryPanel(QWidget):
         layout.addWidget(viewer)
         dialog.resize(780, 500)
         dialog.exec()
+
+    def _save_observed_dids(self) -> None:
+        try:
+            session, address = self._capture_source(*self._address())
+            if not address.channel:
+                raise ValueError("Connect an interface and capture DID responses first")
+            dids = {did for row in self.model.rows if row.source == (session, address)
+                    and (did := confirmed_did(row.request, row.response)) is not None}
+            self._choose_library_file(address, dids, "Discovery")
+        except (OSError, ValueError) as exc:
+            self.message.setText(str(exc))
+
+    def _import_dids(self) -> None:
+        try:
+            tx_id, rx_id, extended = self._address()
+            log, _ = QFileDialog.getOpenFileName(self, "Open candump log", "",
+                                                  "CAN logs (*.log *.txt);;All files (*)")
+            if not log:
+                return
+            channel, accepted = QInputDialog.getText(self, "CAN interface in log", "Interface",
+                                                       text=self._capture_channel)
+            if not accepted:
+                return
+            channel = channel.strip()
+            if not channel or any(char.isspace() for char in channel):
+                raise ValueError("Enter an interface name as shown in the candump log")
+            address = DiagnosticAddress(channel, tx_id, rx_id, extended)
+            with open(log, encoding="utf-8", errors="replace") as stream:
+                dids = read_candump(stream, address)
+            self._choose_library_file(address, dids, "candump")
+        except (OSError, ValueError) as exc:
+            self.message.setText(str(exc))
+
+    def _choose_library_file(self, address: DiagnosticAddress, dids: set[int], source: str) -> None:
+        if not dids:
+            raise ValueError("No positive 0x22 responses matched the selected interface and CAN IDs")
+        folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+        folder = folder / "did-libraries"
+        folder.mkdir(parents=True, exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(
+            self, f"Save new DID library ({len(dids)} DIDs)", str(folder), "JSON (*.json)",
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".json":
+            target = target.with_name(target.name + ".json")
+        try:
+            save_library(target, address, dids, source)
+        except FileExistsError as exc:
+            raise ValueError("This library already exists. Choose a new filename.") from exc
+        self.message.setText(f"Saved {len(dids)} DIDs to {target.name}")
 
     def export(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Export observations", "discovery.csv", "CSV (*.csv)")
