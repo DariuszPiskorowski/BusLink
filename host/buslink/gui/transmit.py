@@ -4,13 +4,14 @@ from __future__ import annotations
 import queue
 import time
 
-from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QPushButton, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..device import Device, DeviceError
 from ..protocol import CanFrame
 from ..socketcan import CanFdFrame, SocketCanDevice
+from .can_config import TxDefinition
 
 
 class SenderThread(QThread):
@@ -52,13 +53,15 @@ class SenderThread(QThread):
         self.wait(1000)
 
 
-COL_ACTIVE, COL_ID, COL_EXT, COL_RTR, COL_DATA, COL_CYCLE, COL_SENT, COL_SEND = range(8)
-HEADERS = ("Cyclic", "ID (hex)", "Ext", "RTR", "Data (hex)", "Cycle [ms]", "Sent", "")
+COL_ACTIVE, COL_ID, COL_EXT, COL_RTR, COL_DATA, COL_CYCLE, COL_SENT, COL_SEND, COL_DESCRIPTION = range(9)
+HEADERS = ("Cyclic", "ID (hex)", "Ext", "RTR", "Data (hex)", "Cycle [ms]", "Sent", "", "Description")
+CYCLIC_PREFERENCE_ROLE = Qt.ItemDataRole.UserRole
 
 
 class TransmitPanel(QWidget):
     send_frame = Signal(object)  # CanFrame
     problem = Signal(str)
+    definitions_changed = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -68,6 +71,9 @@ class TransmitPanel(QWidget):
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(COL_DATA, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(COL_DESCRIPTION, QHeaderView.ResizeMode.Stretch)
+        self.table.itemChanged.connect(self._definition_edited)
+        self.table.model().rowsRemoved.connect(lambda *_: self.definitions_changed.emit())
 
         add = QPushButton("Add frame")
         add.clicked.connect(lambda: self.add_row())
@@ -97,25 +103,63 @@ class TransmitPanel(QWidget):
     # ------------------------------------------------------------ rows
 
     def add_row(self, can_id: str = "123", data: str = "11 22 33 44", cycle: int = 100,
-                extended: bool = False) -> None:
+                extended: bool = False, *, rtr: bool = False, cyclic: bool = False,
+                description: str = "") -> None:
         r = self.table.rowCount()
-        self.table.insertRow(r)
-        for col, checked in ((COL_ACTIVE, False), (COL_EXT, extended), (COL_RTR, False)):
-            item = QTableWidgetItem()
-            item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
-                          | Qt.ItemFlag.ItemIsSelectable)
-            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-            self.table.setItem(r, col, item)
-        self.table.setItem(r, COL_ID, QTableWidgetItem(can_id))
-        self.table.setItem(r, COL_DATA, QTableWidgetItem(data))
-        self.table.setItem(r, COL_CYCLE, QTableWidgetItem(str(cycle)))
-        sent = QTableWidgetItem("0")
-        sent.setFlags(Qt.ItemFlag.ItemIsEnabled)
-        sent.setTextAlignment(int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
-        self.table.setItem(r, COL_SENT, sent)
-        button = QPushButton("Send")
-        button.clicked.connect(lambda: self._send_row(self._row_of(button)))
-        self.table.setCellWidget(r, COL_SEND, button)
+        with QSignalBlocker(self.table):
+            self.table.insertRow(r)
+            for col, checked in ((COL_ACTIVE, False), (COL_EXT, extended), (COL_RTR, rtr)):
+                item = QTableWidgetItem()
+                item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+                              | Qt.ItemFlag.ItemIsSelectable)
+                item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+                if col == COL_ACTIVE:
+                    item.setData(CYCLIC_PREFERENCE_ROLE, cyclic)
+                    if cyclic:
+                        item.setToolTip("Saved as cyclic. Check to start sending in this session.")
+                self.table.setItem(r, col, item)
+            self.table.setItem(r, COL_ID, QTableWidgetItem(can_id))
+            self.table.setItem(r, COL_DATA, QTableWidgetItem(data))
+            self.table.setItem(r, COL_CYCLE, QTableWidgetItem(str(cycle)))
+            self.table.setItem(r, COL_DESCRIPTION, QTableWidgetItem(description))
+            sent = QTableWidgetItem("0")
+            sent.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            sent.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.table.setItem(r, COL_SENT, sent)
+            button = QPushButton("Send")
+            button.clicked.connect(lambda: self._send_row(self._row_of(button)))
+            self.table.setCellWidget(r, COL_SEND, button)
+        self.definitions_changed.emit()
+
+    def restore(self, rows: list[TxDefinition]) -> None:
+        for row in rows:
+            can_id = f"{row.can_id:08X}" if row.extended else f"{row.can_id:03X}"
+            self.add_row(can_id, row.payload, row.cycle_ms, row.extended,
+                         rtr=row.rtr, cyclic=row.cyclic, description=row.description)
+
+    def _definition_edited(self, item: QTableWidgetItem) -> None:
+        if item.column() == COL_SENT:
+            return
+        if item.column() == COL_ACTIVE:
+            enabled = item.checkState() == Qt.CheckState.Checked
+            with QSignalBlocker(self.table):
+                item.setData(CYCLIC_PREFERENCE_ROLE, enabled)
+                item.setToolTip("")
+        self.definitions_changed.emit()
+
+    def definitions(self) -> list[TxDefinition]:
+        rows = []
+        for r in range(self.table.rowCount()):
+            try:
+                can_id, data, ext, rtr = self._frame_values(r)
+                cycle = int(self.table.item(r, COL_CYCLE).text())
+                cyclic = self.table.item(r, COL_ACTIVE).data(CYCLIC_PREFERENCE_ROLE)
+                description = self.table.item(r, COL_DESCRIPTION).text()
+                rows.append(TxDefinition(can_id, ext, data.hex(" ").upper(), len(data),
+                                         rtr, cyclic, cycle, description))
+            except ValueError as exc:
+                raise ValueError(f"Transmit row {r + 1}: {exc}") from exc
+        return rows
 
     def _row_of(self, widget) -> int:
         for r in range(self.table.rowCount()):
@@ -130,15 +174,27 @@ class TransmitPanel(QWidget):
         self._due.clear()
 
     def stop_all(self) -> None:
-        for r in range(self.table.rowCount()):
-            self.table.item(r, COL_ACTIVE).setCheckState(Qt.CheckState.Unchecked)
+        changed = False
+        with QSignalBlocker(self.table):
+            for r in range(self.table.rowCount()):
+                item = self.table.item(r, COL_ACTIVE)
+                if item.data(CYCLIC_PREFERENCE_ROLE):
+                    item.setCheckState(Qt.CheckState.Unchecked)
+                    item.setData(CYCLIC_PREFERENCE_ROLE, False)
+                    item.setToolTip("")
+                    changed = True
+        if changed:
+            self.definitions_changed.emit()
 
-    def frame_at(self, r: int) -> CanFrame:
+    def _frame_values(self, r: int) -> tuple[int, bytes, bool, bool]:
         can_id = int(self.table.item(r, COL_ID).text().strip() or "0", 16)
         ext = self.table.item(r, COL_EXT).checkState() == Qt.CheckState.Checked
         rtr = self.table.item(r, COL_RTR).checkState() == Qt.CheckState.Checked
         text = self.table.item(r, COL_DATA).text().replace(" ", "").replace(".", "")
-        data = bytes.fromhex(text)
+        return can_id, bytes.fromhex(text), ext, rtr
+
+    def frame_at(self, r: int) -> CanFrame:
+        can_id, data, ext, rtr = self._frame_values(r)
         if self.fd:
             return CanFdFrame(can_id, data, ext, remote=rtr)
         if rtr:

@@ -1,6 +1,9 @@
 import os
 import socket
 import time
+from queue import Empty, Queue
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from threading import Event
 from unittest.mock import Mock, patch
@@ -8,7 +11,7 @@ from unittest.mock import Mock, patch
 from test_socketcan import link
 
 try:
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QTimer, Qt
     from PySide6.QtWidgets import QApplication, QMessageBox
 except ImportError:
     QApplication = None
@@ -22,6 +25,11 @@ class SocketCanGuiTests(unittest.TestCase):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         cls.app = QApplication.instance() or QApplication([])
 
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config_path = Path(directory.name) / "can.json"
+
     def wait_until(self, predicate, timeout=2):
         deadline = time.monotonic() + timeout
         while not predicate() and time.monotonic() < deadline:
@@ -34,7 +42,7 @@ class SocketCanGuiTests(unittest.TestCase):
         from buslink.socketcan import CanFdFrame, URL_PREFIX, encode_frame
 
         with patch("buslink.gui.app.available_channels", return_value=["can0"]):
-            win = MainWindow()
+            win = MainWindow(self.config_path)
         try:
             self.assertFalse(win._interface_actions[1].isVisible())
             self.assertEqual(win.port.findData(URL_PREFIX + "can1"), -1)
@@ -82,13 +90,76 @@ class SocketCanGuiTests(unittest.TestCase):
                 self.wait_until(lambda: win._socketcan_connect is None)
                 self.assertTrue(win.device.connected)
                 self.assertIn("#2ea043", win.st_interface.styleSheet())
+                win.transmit.add_row()
                 self.assertIsInstance(win.transmit.frame_at(0), CanFdFrame)
                 receive.set()
                 win.device._thread.join(timeout=1)
                 win._drain()
                 self.assertEqual(win.trace.data(win.trace.index(0, 1)), "RX FD")
+                description = win.trace.index(0, win.trace.description_column)
+                self.assertEqual(description.data(Qt.ItemDataRole.ToolTipRole), URL_PREFIX + "can0")
                 self.assertIsNone(win.device)
                 self.assertNotIn("#2ea043", win.st_interface.styleSheet())
+        finally:
+            win.close()
+
+    def test_switch_theme_keeps_active_socketcan_rx_and_cyclic_tx(self):
+        from buslink.gui.app import MainWindow
+        from buslink.gui.trace import ASCII_COLUMN, CHANGED_BYTES_ROLE, DATA_COLUMN
+        from buslink.gui.transmit import COL_ACTIVE
+        from buslink.protocol import CanFrame, CanState, CanStatus
+        from buslink.socketcan import URL_PREFIX, encode_frame
+
+        with patch("buslink.gui.app.available_channels", return_value=["can0"]):
+            win = MainWindow(self.config_path)
+        win.port.setCurrentIndex(win.port.findData(URL_PREFIX + "can0"))
+        win.filter_id.setText("123")
+        win.color_changes.click()
+        win.transmit.add_row(cycle=20, description="TX")
+        frames = Queue()
+        sock = Mock()
+
+        def recvmsg(size):
+            try:
+                return frames.get(timeout=0.02), [], 0, ("can0",)
+            except Empty:
+                raise socket.timeout from None
+
+        sock.recvmsg.side_effect = recvmsg
+        sock.send.side_effect = len
+        frames.put(encode_frame(CanFrame(0x123, b"A0")))
+        try:
+            with patch("buslink.socketcan.read_link", return_value=link()), \
+                    patch("buslink.socketcan.configure_link"), \
+                    patch("buslink.socketcan.socket.socket", return_value=sock):
+                win.connect_btn.click()
+                self.wait_until(lambda: win.device is not None and win.trace.rowCount() == 1)
+                dev = win.device
+                tx_active = win.transmit.table.item(0, COL_ACTIVE)
+                tx_active.setCheckState(Qt.CheckState.Checked)
+                self.wait_until(lambda: sock.send.call_count > 0)
+                proxy = win.trace_view.model()
+                desc = proxy.index(0, win.trace.description_column)
+                self.assertTrue(proxy.setData(desc, "RX"))
+                win._inbox.append(CanStatus(state=CanState.ERROR_WARNING))
+                self.wait_until(lambda: "error warning" in win.st_state.text())
+
+                before = sock.send.call_count
+                settings = win._can_config.connection
+                win.theme_button.click()
+                self.assertIs(win.device, dev)
+                self.assertTrue(dev.connected)
+                self.assertIn(win._theme.warning, win.st_state.text())
+                self.assertIn(win._theme.connected, win.st_interface.styleSheet())
+                self.assertEqual(win._can_config.connection, settings)
+                self.assertEqual(win.filter_id.text(), "123")
+                self.assertEqual(desc.data(), "RX")
+                self.assertEqual(win.transmit.definitions()[0].description, "TX")
+                frames.put(encode_frame(CanFrame(0x123, b"A1")))
+                self.wait_until(lambda: win.trace.rowCount() == 2 and sock.send.call_count > before)
+                self.assertEqual(proxy.index(1, ASCII_COLUMN).data(), "A1")
+                self.assertEqual(proxy.index(1, DATA_COLUMN).data(CHANGED_BYTES_ROLE), (1,))
+                sock.close.assert_not_called()
         finally:
             win.close()
 
@@ -103,7 +174,7 @@ class SocketCanGuiTests(unittest.TestCase):
         from buslink.socketcan import URL_PREFIX
 
         with patch("buslink.gui.app.available_channels", return_value=["can0"]):
-            win = MainWindow()
+            win = MainWindow(self.config_path)
         win.show()
         win.port.setCurrentIndex(win.port.findData(URL_PREFIX + "can0"))
         before = link()

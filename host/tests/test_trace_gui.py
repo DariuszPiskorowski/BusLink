@@ -7,12 +7,13 @@ import pytest
 pytest.importorskip("PySide6")
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFontMetrics, QImage, QPainter
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
 
 from buslink.gui.app import MainWindow
-from buslink.gui.theme import apply_theme
-from buslink.gui.trace import (CHANGED_BYTES_ROLE, CHANGED_COLOR, DATA_COLUMN,
+from buslink.gui.theme import THEMES, apply_theme
+from buslink.gui.trace import (ASCII_COLUMN, CHANGED_BYTES_ROLE, COUNT_COLUMN,
+                               CYCLE_COLUMN, DATA_COLUMN, DESCRIPTION_COLUMN,
                                TraceFilter, TraceModel)
 from buslink.protocol import CanFrame, CanRx, CanTxDone
 from buslink.socketcan import CanFdFrame
@@ -85,8 +86,8 @@ def test_fixed_expiry_changes_only_affected_data_cell(app):
         assert model.index(1, 0).data(Qt.ItemDataRole.BackgroundRole) is None
         clock.return_value = 10.49
         model.add_frames([(CanFrame(0x123, b"\x00\x02", timestamp_us=400), False)])
-        assert model.index(1, 5).data() == "3"
-        assert model.index(1, 6).data() == "0.2"
+        assert model.index(1, COUNT_COLUMN).data() == "3"
+        assert model.index(1, CYCLE_COLUMN).data() == "0.2"
         assert model.index(1, DATA_COLUMN).data(CHANGED_BYTES_ROLE) == (1,)
         notifications.clear()
         model.refresh_highlights()
@@ -99,12 +100,15 @@ def test_fixed_expiry_changes_only_affected_data_cell(app):
         assert len(notifications) == 1
 
 
-def test_trace_controls_record_and_render_only_changed_byte(app, tmp_path):
+@pytest.mark.parametrize("theme_name", ["dark", "light"])
+def test_trace_controls_record_and_render_only_changed_byte(app, tmp_path, theme_name):
     apply_theme(app)
     with patch("buslink.gui.app.available_channels", return_value=[]):
-        win = MainWindow()
+        win = MainWindow(tmp_path / "can.json")
     try:
         win.show()
+        if theme_name == "light":
+            win.theme_button.click()
         win._ui_timer.stop()
         win.connect_btn.click()
         device = win.device
@@ -145,7 +149,7 @@ def test_trace_controls_record_and_render_only_changed_byte(app, tmp_path):
         finally:
             painter.end()
         gold_pixels = [x for x in range(image.width()) for y in range(image.height())
-                       if image.pixelColor(x, y) == CHANGED_COLOR]
+                       if image.pixelColor(x, y) == QColor(THEMES[theme_name].changed)]
         char_width = option.fontMetrics.horizontalAdvance("0")
         assert gold_pixels
         assert min(gold_pixels) >= 3 * char_width
@@ -159,13 +163,13 @@ def test_trace_controls_record_and_render_only_changed_byte(app, tmp_path):
         assert proxy.rowCount() == win.trace.rowCount()
         win.filter_id.setText("7DF")
         win.fixed_btn.click()
-        assert proxy.columnCount() == 7
+        assert proxy.columnCount() == 9
         win._inbox.extend([CanRx(CanFrame(0x7DF, b"\x01")),
                            CanRx(CanFrame(0x7DF, b"\x02"))])
         win._drain()
         assert proxy.rowCount() == 1
         assert proxy.index(0, DATA_COLUMN).data(CHANGED_BYTES_ROLE) == (0,)
-        assert proxy.index(0, 5).data() == "2"
+        assert proxy.index(0, COUNT_COLUMN).data() == "2"
     finally:
         win.close()
 
@@ -193,3 +197,45 @@ def test_last_byte_of_64_byte_fd_frame(app, fixed):
     model.add_frames([(CanFdFrame(0x123, bytes(64)), False),
                       (CanFdFrame(0x123, bytes(63) + b"\xff"), False)])
     assert proxy.index(proxy.rowCount() - 1, DATA_COLUMN).data(CHANGED_BYTES_ROLE) == (63,)
+
+
+@pytest.mark.parametrize(("frame", "expected"), [
+    (CanFrame(0x123, bytes.fromhex("01 4B 4F 53 54 43 4C 5F")), ".KOSTCL_"),
+    (CanFrame(0x123, b" <&>!~ "), " <&>!~ "),
+    (CanFrame(0x123, bytes.fromhex("00 09 0A 1F 20 7E 7F FF")), ".... ~.."),
+    (CanFrame(0x123), ""),
+    (CanFrame(0x123, remote=True, dlc=8), ""),
+    (CanFdFrame(0x123, bytes(range(32, 96))), "".join(map(chr, range(32, 96)))),
+    (CanFdFrame(0x123, b"A\xff" * 32), "A." * 32),
+    (CanFdFrame(0x123), ""),
+])
+def test_ascii_conversion(app, frame, expected):
+    trace = TraceModel()
+    trace.add_frames([(frame, False)])
+    index = trace.index(0, ASCII_COLUMN)
+    assert index.data() == expected
+    assert len(index.data()) == len(frame.data)
+    if frame.data == b" <&>!~ ":
+        assert index.data(Qt.ItemDataRole.ToolTipRole) == "<pre> &lt;&amp;&gt;!~ </pre>"
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_ascii_updates_with_trace_payload_and_filter(app, fixed):
+    trace = TraceModel()
+    trace.set_fixed(fixed)
+    trace.set_color_changes(True)
+    proxy = TraceFilter(trace)
+    proxy.set_can_id(0x123)
+    headers = [proxy.headerData(col, Qt.Orientation.Horizontal)
+               for col in range(proxy.columnCount())]
+    assert headers[DATA_COLUMN:DESCRIPTION_COLUMN + 1] == ["Data", "ASCII", "Description"]
+
+    trace.add_frames([(CanFrame(0x123, b" A"), False), (CanFrame(0x456, b"hidden"), False)])
+    assert proxy.index(0, ASCII_COLUMN).data() == " A"
+    assert proxy.setData(proxy.index(0, DESCRIPTION_COLUMN), "Pierwsza ramka")
+    trace.add_frames([(CanFrame(0x123, b"B "), False)])
+    assert [proxy.index(row, ASCII_COLUMN).data() for row in range(proxy.rowCount())] == (
+        ["B "] if fixed else [" A", "B "])
+    last = proxy.rowCount() - 1
+    assert proxy.index(last, DATA_COLUMN).data(CHANGED_BYTES_ROLE) == (0, 1)
+    assert proxy.index(last, DESCRIPTION_COLUMN).data() == ""

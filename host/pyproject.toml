@@ -24,5 +24,8 @@ buslink-gui = "buslink.gui.app:main"
 [tool.setuptools.packages.find]
 include = ["buslink*"]
 
+[tool.setuptools.package-data]
+"buslink.gui" = ["buslink.svg"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

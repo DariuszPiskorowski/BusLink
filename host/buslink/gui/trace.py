@@ -4,25 +4,31 @@ from __future__ import annotations
 import time
 from bisect import bisect_left
 from collections import OrderedDict
+from html import escape
 from itertools import groupby
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QSortFilterProxyModel, Qt
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPointF, QSortFilterProxyModel, Qt, Signal
 from PySide6.QtGui import QColor, QPalette, QTextCharFormat, QTextLayout
 from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from ..protocol import CanFrame
 from ..socketcan import CanFdFrame
+from .can_config import DEFAULT_THEME, DescriptionKey
+from .theme import THEMES, Theme
 
-TX_COLOR = QColor("#7cc4ff")
-CHANGED_COLOR = QColor("#ffd166")
 HIGHLIGHT_S = 0.5
 FRAME_ID_ROLE = Qt.ItemDataRole.UserRole + 1
 CHANGED_BYTES_ROLE = Qt.ItemDataRole.UserRole + 2
 DATA_COLUMN = 4
+ASCII_COLUMN = 5
+DESCRIPTION_COLUMN = 6
+COUNT_COLUMN = 7
+CYCLE_COLUMN = 8
+ASCII_TRANSLATION = bytes(value if 0x20 <= value <= 0x7E else ord(".") for value in range(256))
 
 
-def _frame_key(frame: CanFrame, tx: bool) -> tuple:
-    return frame.extended, frame.id, tx, isinstance(frame, CanFdFrame)
+def _frame_key(frame: CanFrame, tx: bool, channel: str) -> tuple:
+    return frame.extended, frame.id, tx, isinstance(frame, CanFdFrame), channel
 
 
 def _changed_bytes(previous: bytes | None, current: bytes) -> tuple[int, ...]:
@@ -33,25 +39,36 @@ def _changed_bytes(previous: bytes | None, current: bytes) -> tuple[int, ...]:
 
 
 class _Row:
-    __slots__ = ("ts_us", "tx", "frame", "count", "period_us", "changed_bytes", "highlight_until")
+    __slots__ = ("ts_us", "tx", "frame", "count", "period_us", "changed_bytes", "highlight_until", "channel")
 
-    def __init__(self, ts_us: int, tx: bool, frame: CanFrame) -> None:
+    def __init__(self, ts_us: int, tx: bool, frame: CanFrame, channel: str) -> None:
         self.ts_us = ts_us
         self.tx = tx
         self.frame = frame
+        self.channel = channel
         self.count = 1
         self.period_us: int | None = None
         self.changed_bytes: tuple[int, ...] = ()
         self.highlight_until = 0.0
 
+    @property
+    def description_key(self) -> DescriptionKey:
+        frame = self.frame
+        return DescriptionKey(self.channel, frame.extended, frame.id,
+                              isinstance(frame, CanFdFrame), frame.remote, frame.data, self.tx)
+
 
 class TraceModel(QAbstractTableModel):
-    SCROLL_COLUMNS = ("Time [s]", "Dir", "ID", "DLC", "Data")
+    descriptions_changed = Signal()
+
+    SCROLL_COLUMNS = ("Time [s]", "Dir", "ID", "DLC", "Data", "ASCII", "Description")
     FIXED_COLUMNS = SCROLL_COLUMNS + ("Count", "Cycle [ms]")
 
-    def __init__(self, max_rows: int = 50_000, parent=None) -> None:
+    def __init__(self, max_rows: int = 50_000, parent=None, *,
+                 descriptions: dict[DescriptionKey, str] | None = None) -> None:
         super().__init__(parent)
         self.max_rows = max_rows
+        self._descriptions = descriptions if descriptions is not None else {}
         self.fixed = False
         self._rows: list[_Row] = []
         self._keys: dict[tuple, int] = {}
@@ -59,6 +76,7 @@ class TraceModel(QAbstractTableModel):
         self._previous: dict[tuple, bytes] = {}
         self._highlights: OrderedDict[tuple, _Row] = OrderedDict()
         self._color_changes = False
+        self._tx_color = QColor(THEMES[DEFAULT_THEME].tx)
         self._t0: int | None = None
 
     # ------------------------------------------------------------ API
@@ -83,15 +101,18 @@ class TraceModel(QAbstractTableModel):
         self._t0 = None
         self.endResetModel()
 
-    def add_frames(self, items: list[tuple[CanFrame, bool]]) -> None:
+    def add_frames(self, items: list[tuple[CanFrame, bool]], channel: str = "") -> None:
         if not items:
             return
         if self._t0 is None:
             self._t0 = items[0][0].timestamp_us
         if self.fixed:
-            self._add_fixed(items)
+            self._add_fixed(items, channel)
         else:
-            self._add_scroll(items)
+            self._add_scroll(items, channel)
+
+    def set_theme(self, theme: Theme) -> None:
+        self._tx_color = QColor(theme.tx)
 
     def set_color_changes(self, enabled: bool) -> None:
         if enabled == self._color_changes:
@@ -121,13 +142,13 @@ class TraceModel(QAbstractTableModel):
 
     # ------------------------------------------------------------ internals
 
-    def _add_scroll(self, items) -> None:
+    def _add_scroll(self, items, channel: str) -> None:
         rows = []
         keep_from = max(0, len(items) - self.max_rows)
         for i, (frame, tx) in enumerate(items):
-            key = _frame_key(frame, tx)
+            key = _frame_key(frame, tx, channel)
             if i >= keep_from:
-                row = _Row(frame.timestamp_us, tx, frame)
+                row = _Row(frame.timestamp_us, tx, frame, channel)
                 row.changed_bytes = _changed_bytes(self._previous.get(key), frame.data)
                 rows.append(row)
             self._previous[key] = frame.data
@@ -144,16 +165,16 @@ class TraceModel(QAbstractTableModel):
         self._rows.extend(rows)
         self.endInsertRows()
 
-    def _add_fixed(self, items) -> None:
+    def _add_fixed(self, items, channel: str) -> None:
         touched = set()
         added = {}
         deadline = time.monotonic() + HIGHLIGHT_S
         for frame, tx in items:
-            key = _frame_key(frame, tx)
+            key = _frame_key(frame, tx, channel)
             idx = self._keys.get(key)
             row = added.get(key) if idx is None else self._rows[idx]
             if row is None:
-                added[key] = _Row(frame.timestamp_us, tx, frame)
+                added[key] = _Row(frame.timestamp_us, tx, frame, channel)
                 continue
             if frame.data != row.frame.data or frame.dlc != row.frame.dlc:
                 row.changed_bytes = _changed_bytes(row.frame.data, frame.data)
@@ -205,12 +226,55 @@ class TraceModel(QAbstractTableModel):
             return cols[section]
         return None
 
+    @property
+    def description_column(self) -> int:
+        return DESCRIPTION_COLUMN
+
+    def flags(self, index):
+        flags = super().flags(index)
+        if index.isValid() and index.column() == self.description_column:
+            flags |= Qt.ItemFlag.ItemIsEditable
+        return flags
+
+    def setData(self, index, value, role=Qt.ItemDataRole.EditRole) -> bool:
+        if (role != Qt.ItemDataRole.EditRole or not index.isValid()
+                or index.column() != self.description_column or not isinstance(value, str)):
+            return False
+        return self.set_description(self.description_key(index), value)
+
+    def description_key(self, index) -> DescriptionKey:
+        return self._rows[index.row()].description_key
+
+    def set_description(self, key: DescriptionKey, value: str) -> bool:
+        if value == self._descriptions.get(key, ""):
+            return True
+        if value:
+            self._descriptions[key] = value
+        else:
+            del self._descriptions[key]
+        matching = (i for i, row in enumerate(self._rows) if row.description_key == key)
+        self._notify_rows(matching, self.description_column, self.description_column,
+                          [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
+        self.descriptions_changed.emit()
+        return True
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
         row = self._rows[index.row()]
         col = index.column()
         f = row.frame
+        if col == self.description_column:
+            if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
+                return self._descriptions.get(row.description_key, "")
+            if role == Qt.ItemDataRole.ToolTipRole:
+                return row.channel or None
+        if col == ASCII_COLUMN:
+            if role == Qt.ItemDataRole.DisplayRole:
+                return f.data.translate(ASCII_TRANSLATION).decode("ascii")
+            if role == Qt.ItemDataRole.ToolTipRole and f.data:
+                text = f.data.translate(ASCII_TRANSLATION).decode("ascii")
+                return f"<pre>{escape(text)}</pre>"
         if role == Qt.ItemDataRole.DisplayRole:
             if col == 0:
                 return f"{(row.ts_us - (self._t0 or 0)) / 1e6:.6f}"
@@ -221,14 +285,14 @@ class TraceModel(QAbstractTableModel):
                 return f"{f.id:08X}" if f.extended else f"{f.id:03X}"
             if col == 3:
                 return str(f.dlc)
-            if col == 4:
+            if col == DATA_COLUMN:
                 return "remote" if f.remote else " ".join(f"{b:02X}" for b in f.data)
-            if col == 5:
+            if col == COUNT_COLUMN:
                 return str(row.count)
-            if col == 6:
+            if col == CYCLE_COLUMN:
                 return "" if row.period_us is None else f"{row.period_us / 1000:.1f}"
         elif role == Qt.ItemDataRole.ForegroundRole and row.tx:
-            return TX_COLOR
+            return self._tx_color
         elif role == FRAME_ID_ROLE and col == 2:
             return f.id
         elif role == CHANGED_BYTES_ROLE and col == DATA_COLUMN and self._color_changes:
@@ -236,7 +300,7 @@ class TraceModel(QAbstractTableModel):
                 if self.fixed and row.changed_bytes and time.monotonic() >= row.highlight_until:
                     return ()
                 return row.changed_bytes
-        elif role == Qt.ItemDataRole.TextAlignmentRole and col in (0, 3, 5, 6):
+        elif role == Qt.ItemDataRole.TextAlignmentRole and col in (0, 3, COUNT_COLUMN, CYCLE_COLUMN):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
 
@@ -254,7 +318,35 @@ class TraceFilter(QSortFilterProxyModel):
         self.setFilterRegularExpression("" if can_id is None else rf"\A{can_id}\z")
 
 
+class TraceDescriptionDelegate(QStyledItemDelegate):
+    def createEditor(self, parent, option, index):
+        editor = super().createEditor(parent, option, index)
+        if editor is not None:
+            proxy = index.model()
+            editor.trace_model = proxy.sourceModel()
+            editor.trace_key = editor.trace_model.description_key(proxy.mapToSource(index))
+            editor.trace_initialized = False
+        return editor
+
+    def setEditorData(self, editor, index) -> None:
+        # Fixed view can receive a different payload while the editor has focus.
+        if not editor.trace_initialized:
+            super().setEditorData(editor, index)
+            editor.trace_initialized = True
+
+    def setModelData(self, editor, model, index) -> None:
+        editor.trace_model.set_description(editor.trace_key, editor.text())
+
+
 class TraceDataDelegate(QStyledItemDelegate):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.set_theme(THEMES[DEFAULT_THEME])
+
+    def set_theme(self, theme: Theme) -> None:
+        self._changed_color = QColor(theme.changed)
+        self._changed_selected = QColor(theme.changed_selected)
+
     def paint(self, painter, option, index) -> None:
         changed = index.data(CHANGED_BYTES_ROLE)
         if not changed:
@@ -274,8 +366,9 @@ class TraceDataDelegate(QStyledItemDelegate):
             return
 
         # The default right elision preserves the positions of all visible bytes.
+        selected = opt.state & QStyle.StateFlag.State_Selected
         highlight = QTextCharFormat()
-        highlight.setForeground(CHANGED_COLOR)
+        highlight.setForeground(self._changed_selected if selected else self._changed_color)
         formats = []
         visible_length = len(text.rstrip("…"))
         for byte_index in changed:
@@ -294,7 +387,6 @@ class TraceDataDelegate(QStyledItemDelegate):
         line.setLineWidth(text_rect.width())
         layout.endLayout()
 
-        selected = opt.state & QStyle.StateFlag.State_Selected
         role = QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text
         painter.save()
         painter.setClipRect(text_rect, Qt.ClipOperation.IntersectClip)
