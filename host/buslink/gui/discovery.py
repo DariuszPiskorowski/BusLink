@@ -1,0 +1,810 @@
+"""Passive CAN observation and one-shot diagnostic reads."""
+from __future__ import annotations
+
+import csv
+import re
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from html import escape
+from threading import Event
+from typing import Callable
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, Signal
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
+                               QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QTableView,
+                               QVBoxLayout, QWidget)
+
+from ..protocol import CanFrame
+from ..socketcan import CanFdFrame
+from .isotp_socket import IsoTpSocket, MAX_PDU
+from .theme import mono_font
+from .trace import ASCII_TRANSLATION, format_decimal
+
+COLUMNS = ("Request", "Response HEX", "Decimal", "ASCII", "CAN ID", "Status", "Time", "Description")
+REQUEST, HEX, DECIMAL, ASCII, CAN_ID, STATUS, TIMESTAMP, DESCRIPTION = range(len(COLUMNS))
+PAYLOAD_COLUMNS = (HEX, DECIMAL, ASCII)
+MAX_ROWS = 2_000
+MAX_RESULT_BYTES = 8 * MAX_PDU
+TESTER_PRESENT = bytes.fromhex("3E 00")
+TESTER_REPLY = bytes.fromhex("7E 00")
+TESTER_INTERVAL = 2.0
+
+
+def format_payload(payload: bytes, column: int) -> str:
+    if column == HEX:
+        return payload.hex(" ").upper()
+    if column == DECIMAL:
+        return format_decimal(payload)
+    return payload.translate(ASCII_TRANSLATION).decode("ascii")
+
+
+class IsoTpReceiver:
+    """Reassemble normal-addressing traffic already present on the bus."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.sequence = 1
+        self.payload = bytearray()
+
+    def feed(self, data: bytes, fd: bool) -> bytes | None:
+        if not data:
+            raise ValueError("Empty ISO-TP frame")
+        kind, nibble = divmod(data[0], 16)
+        if kind == 3:
+            return None
+        if kind == 0:
+            self.total = 0
+            self.payload.clear()
+            length, offset = nibble, 1
+            if fd and len(data) > 8:
+                if nibble or len(data) < 2:
+                    raise ValueError("Invalid CAN FD single-frame header")
+                length, offset = data[1], 2
+            if not 0 < length <= len(data) - offset:
+                raise ValueError("Invalid single-frame length")
+            return data[offset:offset + length]
+        if kind == 1:
+            if len(data) < 2:
+                raise ValueError("Incomplete first-frame header")
+            length = (nibble << 8) | data[1]
+            offset = 2
+            if length == 0:
+                if len(data) < 7:
+                    raise ValueError("Incomplete extended length")
+                length, offset = int.from_bytes(data[2:6], "big"), 6
+            if not len(data) - offset < length <= MAX_PDU:
+                raise ValueError("Invalid or oversized first-frame length")
+            self.total, self.sequence = length, 1
+            self.payload = bytearray(data[offset:])
+            return None
+        if kind != 2 or not self.total or nibble != self.sequence or len(data) < 2:
+            raise ValueError("Unexpected ISO-TP frame or sequence number")
+        self.sequence = (self.sequence + 1) & 0xF
+        remaining = self.total - len(self.payload)
+        self.payload.extend(data[1:1 + remaining])
+        if len(self.payload) < self.total:
+            return None
+        result = bytes(self.payload)
+        self.payload.clear()
+        self.total = 0
+        return result
+
+
+@dataclass(frozen=True)
+class Result:
+    request: bytes
+    response: bytes
+    can_id: str
+    status: str
+    timestamp: float
+    description: str = ""
+    raw_tx: tuple[bytes, ...] = ()
+    raw_rx: tuple[bytes, ...] = ()
+
+    @property
+    def tester_present(self) -> bool:
+        return self.request == TESTER_PRESENT and self.response in (b"", TESTER_REPLY)
+
+    @property
+    def size(self) -> int:
+        return len(self.response) + sum(map(len, self.raw_tx)) + sum(map(len, self.raw_rx))
+
+    def text(self, column: int, preview: bool = False, masked: bool = True) -> str:
+        frames = self.raw_tx if column == REQUEST else self.raw_rx
+        if not masked and frames and column in (REQUEST, *PAYLOAD_COLUMNS):
+            render_column = HEX if column == REQUEST else column
+            if preview:
+                frames = frames[:16]
+            text = " | ".join(format_payload(frame, render_column) for frame in frames)
+            if preview and len(frames) < len(self.raw_tx if column == REQUEST else self.raw_rx):
+                text += " … (double-click for full payload)"
+            return text
+        if column in PAYLOAD_COLUMNS:
+            payload = self.response[:256] if preview else self.response
+            text = format_payload(payload, column)
+            if len(payload) < len(self.response):
+                text += " … (double-click for full payload)"
+            return text
+        if column == REQUEST:
+            return self.request.hex(" ").upper()
+        if column == CAN_ID:
+            return self.can_id
+        if column == STATUS:
+            return self.status
+        if column == TIMESTAMP:
+            return f"{self.timestamp:.6f}"
+        return self.description
+
+    def csv_cells(self) -> list[str]:
+        cells = [self.text(column) for column in range(len(COLUMNS))]
+        if cells[ASCII].lstrip()[:1] in ("=", "+", "-", "@"):
+            cells[ASCII] = "'" + cells[ASCII]
+        return cells
+
+
+class ResultsModel(QAbstractTableModel):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.rows: deque[Result] = deque()
+        self.payload_bytes = 0
+        self.masked = True
+
+    def append(self, results: list[Result]) -> None:
+        retained = deque()
+        new_bytes = 0
+        for result in reversed(results[-MAX_ROWS:]):
+            size = result.size
+            if new_bytes + size > MAX_RESULT_BYTES:
+                break
+            retained.appendleft(result)
+            new_bytes += size
+        if not retained:
+            return
+        drop = 0
+        remaining_bytes = self.payload_bytes
+        for row in self.rows:
+            if (len(self.rows) - drop + len(retained) <= MAX_ROWS
+                    and remaining_bytes + new_bytes <= MAX_RESULT_BYTES):
+                break
+            drop += 1
+            remaining_bytes -= row.size
+        if drop:
+            self.beginRemoveRows(QModelIndex(), 0, drop - 1)
+            for _ in range(drop):
+                self.rows.popleft()
+            self.endRemoveRows()
+        first = len(self.rows)
+        self.beginInsertRows(QModelIndex(), first, first + len(retained) - 1)
+        self.rows.extend(retained)
+        self.payload_bytes = remaining_bytes + new_bytes
+        self.endInsertRows()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(COLUMNS)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if index.isValid() and role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            text = self.rows[index.row()].text(index.column(), preview=True, masked=self.masked)
+            if role == Qt.ItemDataRole.ToolTipRole:
+                return f"<pre>{escape(text)}</pre>"
+            return text
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return COLUMNS[section]
+
+
+    def set_masked(self, masked: bool) -> None:
+        self.masked = masked
+        if self.rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, len(COLUMNS) - 1))
+
+
+class ResultsFilter(QSortFilterProxyModel):
+    def filterAcceptsRow(self, row, parent):
+        source = self.sourceModel()
+        return not source.masked or not source.rows[row].tester_present
+
+
+@dataclass
+class ManualRead:
+    tx_id: int
+    rx_id: int
+    extended: bool
+    frame_type: type[CanFrame]
+    request: bytes
+    deadline: float
+    hard_deadline: float
+    cancelled: Event
+    receiver: IsoTpReceiver
+    raw_tx: list[bytes] = field(default_factory=list)
+    raw_rx: list[bytes] = field(default_factory=list)
+    last_rx: float = 0.0
+    raw_segmented: bool = False
+    saw_rx: bool = False
+
+    @property
+    def response_prefix(self) -> bytes:
+        if self.request[0] == 0x22:
+            return b"\x62" + self.request[1:]
+        return b"\x59\x02"
+
+    @property
+    def can_id_text(self) -> str:
+        return f"{self.rx_id:08X}" if self.extended else f"{self.rx_id:03X}"
+
+    def frame(self, payload: bytes) -> CanFrame:
+        return self.frame_type(self.tx_id, payload, extended=self.extended)
+
+    def result(self, response: bytes, status: str, timestamp: float, description: str = "") -> Result:
+        return Result(self.request, response, self.can_id_text, status, timestamp, description,
+                      tuple(self.raw_tx), tuple(self.raw_rx))
+
+
+class DiscoveryPanel(QWidget):
+    """Keep passive capture separate from explicitly requested reads."""
+
+    mask_changed = Signal(bool)
+
+    def __init__(self, parent=None, *,
+                 submit: Callable[[CanFrame, Event], bool] | None = None,
+                 can_read: Callable[[CanFrame], bool] | None = None,
+                 masked: bool = True) -> None:
+        super().__init__(parent)
+        self.running = False
+        self._submit = submit
+        self._can_read = can_read
+        self._channel: str | None = None
+        self._socket: IsoTpSocket | None = None
+        self._session_address: tuple[int, int, bool] | None = None
+        self._tester_due = 0.0
+        self._send_message = ""
+        self._passive_raw: dict[tuple[int, bool], list[bytes]] = {}
+        self._passive_raw_tx: tuple[bytes, ...] = ()
+        self._read_frame_type: type[CanFrame] | None = None
+        self._manual: ManualRead | None = None
+        self._passive_address = ("7E0", "7E8", False)
+        self._manual_address = ("", "", False)
+        self._manual_mode = False
+        self.paused = False
+        self.pending = b""
+        self.deadline = 0.0
+        self.receivers: dict[tuple[int, bool], IsoTpReceiver] = {}
+        self.positive = self.negative = self.timeouts = 0
+        self.mode = QComboBox()
+        self.mode.addItems(["UDS / ISO-TP (passive)", "Raw CAN (passive)", "Read one UDS value"])
+        self.request_id = QLineEdit("7E0")
+        self.response_id = QLineEdit("7E8")
+        self.extended = QCheckBox("29-bit")
+        self.sid = QLineEdit()
+        self.sid.setPlaceholderText("22 or 19")
+        self.sid.setMaximumWidth(105)
+        self.parameter = QLineEdit()
+        self.parameter.setPlaceholderText("DID (49 7C) or DTC mask (FF)")
+        self.read_button = QPushButton("Send one read")
+        self.timeout = QSpinBox()
+        self.timeout.setRange(50, 60_000)
+        self.timeout.setValue(1000)
+        self.timeout.setSuffix(" ms")
+        self.extended_timeout = QSpinBox()
+        self.extended_timeout.setRange(50, 60_000)
+        self.extended_timeout.setValue(5000)
+        self.extended_timeout.setSuffix(" ms")
+        self.negative_check = QCheckBox("Show negatives")
+        self.mask = QCheckBox("Maskuj Dane")
+        self.mask.setChecked(masked)
+        self.tester = QCheckBox("TesterPresent (2 s)")
+        self.tester.toggled.connect(self._controls)
+        self.start_button = QPushButton("Start monitoring")
+        self.pause_button = QPushButton("Pause")
+        self.stop_button = QPushButton("Stop")
+        export = QPushButton("Export CSV")
+        self.start_button.clicked.connect(self.start)
+        self.pause_button.clicked.connect(self.toggle_pause)
+        self.read_button.clicked.connect(self.read_once)
+        self.mode.currentIndexChanged.connect(self._change_mode)
+        self.stop_button.clicked.connect(lambda: self.stop())
+        export.clicked.connect(self.export)
+        self.summary = QLabel()
+        self.message = QLabel("Receive-only observation of existing traffic")
+        self.model = ResultsModel(self)
+        self.model.masked = masked
+        self.filtered = ResultsFilter(self)
+        self.filtered.setDynamicSortFilter(False)
+        self.filtered.setSourceModel(self.model)
+        self.mask.toggled.connect(self._mask_changed)
+        self.view = QTableView()
+        self.view.setModel(self.filtered)
+        self.view.setAlternatingRowColors(True)
+        self.view.horizontalHeader().setStretchLastSection(True)
+        self.view.setWordWrap(False)
+        self.view.doubleClicked.connect(self._show_payload)
+        layout = QVBoxLayout(self)
+        fields = QHBoxLayout()
+        fields.addWidget(self.mode)
+        for label, field in (("Request CAN ID", self.request_id), ("Response CAN ID", self.response_id),
+                             ("P2", self.timeout), ("P2*", self.extended_timeout)):
+            fields.addWidget(QLabel(label))
+            fields.addWidget(field)
+        fields.addWidget(self.extended)
+        layout.addLayout(fields)
+        self.read_controls = QWidget()
+        read_layout = QHBoxLayout(self.read_controls)
+        read_layout.setContentsMargins(0, 0, 0, 0)
+        read_layout.addWidget(QLabel("Service (hex)"))
+        read_layout.addWidget(self.sid)
+        read_layout.addWidget(QLabel("DID / DTC mask (hex)"))
+        read_layout.addWidget(self.parameter)
+        read_layout.addWidget(self.read_button)
+        read_layout.addWidget(self.tester)
+        read_layout.addStretch()
+        layout.addWidget(self.read_controls)
+        actions = QHBoxLayout()
+        for widget in (self.start_button, self.pause_button, self.stop_button, self.negative_check, self.mask, export):
+            actions.addWidget(widget)
+        actions.addStretch()
+        layout.addLayout(actions)
+        layout.addWidget(self.message)
+        layout.addWidget(self.summary)
+        layout.addWidget(self.view)
+        self._controls()
+        self._summary()
+
+    def _change_mode(self) -> None:
+        manual = self.mode.currentIndex() == 2
+        if manual != self._manual_mode:
+            address = self.request_id.text(), self.response_id.text(), self.extended.isChecked()
+            if manual:
+                self._passive_address = address
+                tx_id, rx_id, extended = self._manual_address
+            else:
+                self._manual_address = address
+                tx_id, rx_id, extended = self._passive_address
+            self.request_id.setText(tx_id)
+            self.response_id.setText(rx_id)
+            self.extended.setChecked(extended)
+            self._manual_mode = manual
+        self.message.setText("Enter CAN IDs and a read-only UDS service" if manual
+                             else "Receive-only observation of existing traffic")
+        self._controls()
+
+    def _mask_changed(self, masked: bool) -> None:
+        self.model.set_masked(masked)
+        self.filtered.invalidate()
+        self.mask_changed.emit(masked)
+
+    def set_read_connection(self, frame_type: type[CanFrame] | None,
+                            channel: str | None = None) -> None:
+        self._read_frame_type = frame_type
+        self._channel = channel
+        if frame_type is None and (self._manual is not None or self._socket is not None):
+            self.stop("Disconnected")
+        self._controls()
+
+    def _controls(self) -> None:
+        busy = self.running or self._manual is not None
+        self.start_button.setVisible(not self._manual_mode)
+        self.start_button.setEnabled(not busy)
+        self.pause_button.setVisible(not self._manual_mode)
+        self.pause_button.setEnabled(self.running)
+        self.stop_button.setEnabled(busy or self._socket is not None)
+        self.pause_button.setText("Resume" if self.paused else "Pause")
+        self.read_controls.setVisible(self._manual_mode)
+        self.tester.setEnabled(self._channel is not None and not busy and self._socket is None)
+        self.read_button.setEnabled(not busy and self._read_frame_type is not None)
+        for field in (self.mode, self.request_id, self.response_id, self.extended,
+                      self.timeout, self.extended_timeout, self.sid, self.parameter):
+            field.setEnabled(not busy and (self._socket is None
+                             or field not in (self.mode, self.request_id, self.response_id, self.extended)))
+
+    def _address(self) -> tuple[int, int, bool]:
+        extended = self.extended.isChecked()
+        limit = 0x1FFFFFFF if extended else 0x7FF
+        values = [field.text().strip() for field in (self.request_id, self.response_id)]
+        if not all(re.fullmatch(r"[0-9a-fA-F]{1,8}", value) for value in values):
+            raise ValueError("Enter two distinct CAN IDs for the selected format")
+        tx_id, rx_id = (int(value, 16) for value in values)
+        if max(tx_id, rx_id) > limit:
+            raise ValueError("Enable 29-bit for IDs above 7FF" if not extended
+                             else "29-bit CAN IDs must be at most 1FFFFFFF")
+        if tx_id == rx_id:
+            raise ValueError("Request and response CAN IDs must be different")
+        return tx_id, rx_id, extended
+
+    def read_once(self) -> None:
+        if (not self._manual_mode or self._manual is not None or self.running
+                or self._read_frame_type is None):
+            return
+        try:
+            tx_id, rx_id, extended = self._address()
+            if tx_id == 0x7DF or (extended and tx_id & 0x1FFF0000 == 0x18DB0000):
+                raise ValueError("Enter the ECU's physical request ID")
+            sid, parameter = self.sid.text().strip().upper(), self.parameter.text().strip()
+            if sid == "22" and re.fullmatch(r"[0-9a-fA-F]{2}\s*[0-9a-fA-F]{2}", parameter):
+                request = b"\x22" + bytes.fromhex(parameter)
+            elif sid == "19" and re.fullmatch(r"[0-9a-fA-F]{2}", parameter):
+                request = b"\x19\x02" + bytes.fromhex(parameter)
+            else:
+                raise ValueError("Enter a DID like 497C or 49 7C for 22, or a status mask like FF for 19")
+        except ValueError as exc:
+            self.message.setText(str(exc))
+            return
+        self._start_manual(request, (tx_id, rx_id, extended))
+
+    def _start_manual(self, request: bytes, address: tuple[int, int, bool]) -> None:
+        frame_type = self._read_frame_type
+        if frame_type is None:
+            return
+        tx_id, rx_id, extended = address
+        now = time.monotonic()
+        read = ManualRead(tx_id, rx_id, extended, frame_type, request,
+                          now + self.timeout.value() / 1000, now + 60,
+                          Event(), IsoTpReceiver())
+        frame = read.frame(bytes((len(request),)) + request)
+        details = f"TX {tx_id:X} → RX {rx_id:X} · UDS {request.hex(' ').upper()}"
+        if self._can_read is not None and not self._can_read(frame):
+            self._finish_manual(f"{details} · CAN unavailable or cyclic TX is active")
+            return
+        try:
+            if self._channel is not None:
+                if self._socket is None:
+                    self._socket = IsoTpSocket(self._channel, *address, frame_type is CanFdFrame)
+                    self._session_address = address
+                elif self._session_address != address:
+                    raise OSError("Stop the current diagnostic session before changing IDs")
+                else:
+                    # Discard late responses from the previous transaction before a new write.
+                    for _ in range(32):
+                        if self._socket.receive() is None:
+                            break
+                    else:
+                        raise OSError("Too much unrelated ISO-TP traffic before write")
+                self._socket.send(request)
+                self._send_message = f"{self._channel} · {details} · accepted by SocketCAN ISO-TP"
+            elif self._submit is not None and self._submit(frame, read.cancelled):
+                read.raw_tx.append(frame.data)
+                self._send_message = f"{details} · queued for CAN adapter"
+            else:
+                raise OSError("Unable to queue the CAN frame")
+        except OSError as exc:
+            self._finish_manual(f"{details} · transport error: {exc}")
+            return
+        self._manual = read
+        self._tester_due = now + TESTER_INTERVAL
+        self.message.setText(f"{self._send_message} · awaiting response")
+        self._controls()
+
+    def _close_socket(self) -> None:
+        if self._socket is not None:
+            self._socket.close()
+            self._socket = None
+        self._session_address = None
+
+    def _finish_manual(self, message: str, *, keep: bool = False) -> None:
+        if self._manual is not None:
+            self._manual.cancelled.set()
+            self._manual = None
+        if not keep or not self.tester.isChecked():
+            self._close_socket()
+        self.message.setText(message)
+        self._controls()
+        self._summary()
+
+    def transport_error(self, message: str) -> None:
+        if self._manual is not None and self._socket is None:
+            self._finish_manual(f"{self._send_message} · transmit error: {message}")
+
+    def _summary(self) -> None:
+        self.summary.setText(f"Positive {self.positive}   Negative {self.negative}   Timeouts {self.timeouts}")
+
+    def start(self) -> None:
+        if self.running or self._manual_mode:
+            return
+        self.raw = self.mode.currentIndex() == 1
+        if not self.raw:
+            try:
+                self.tx_id, self.rx_id, self.is_extended = self._address()
+            except ValueError as exc:
+                self.message.setText(str(exc))
+                return
+        self.running = True
+        self.message.setText("Monitoring existing traffic")
+        self._controls()
+
+    def _reset_transaction(self) -> None:
+        self.pending = b""
+        self.receivers.clear()
+        self._passive_raw.clear()
+        self._passive_raw_tx = ()
+
+    def toggle_pause(self) -> None:
+        if self.running:
+            self.paused = not self.paused
+            self._reset_transaction()
+            self.message.setText("Paused" if self.paused else "Monitoring existing traffic")
+            self._controls()
+
+    def stop(self, reason: str = "Stopped") -> None:
+        if self._manual is not None or self._socket is not None:
+            self._finish_manual(reason)
+        if self.running:
+            self.running = self.paused = False
+            self._reset_transaction()
+            self.message.setText(reason)
+            self._controls()
+
+    def observe(self, frames: list[tuple[CanFrame, bool]]) -> None:
+        if self._socket is not None:
+            self._poll_socket(frames)
+            return
+        if self._manual is not None:
+            self._observe_manual(frames)
+            return
+        if not self.running or self.paused:
+            return
+        results = deque(maxlen=MAX_ROWS)
+        now = time.monotonic()
+        if self.pending and now >= self.deadline:
+            self.timeouts += 1
+            self._reset_transaction()
+        for frame, tx in frames:
+            can_id = f"{frame.id:08X}" if frame.extended else f"{frame.id:03X}"
+            timestamp = frame.timestamp_us / 1e6
+            if self.raw:
+                if not tx:
+                    results.append(Result(b"", frame.data, can_id, "Observed RX", timestamp,
+                                          "RTR" if frame.remote else "Uncorrelated"))
+                continue
+            if (frame.remote or frame.extended != self.is_extended
+                    or frame.id not in (self.tx_id, self.rx_id) or tx and frame.id == self.rx_id):
+                continue
+            fd = isinstance(frame, CanFdFrame)
+            key = frame.id, fd
+            if key not in self.receivers:
+                self.receivers[key] = IsoTpReceiver()
+            kind = frame.data[0] >> 4 if frame.data else -1
+            if kind in (0, 1):
+                self._passive_raw[key] = [frame.data]
+            elif kind == 2 and key in self._passive_raw and len(self._passive_raw[key]) < MAX_PDU // 7 + 1:
+                self._passive_raw[key].append(frame.data)
+            try:
+                payload = self.receivers[key].feed(frame.data, fd)
+            except ValueError as exc:
+                self.receivers.pop(key)
+                self._passive_raw.pop(key, None)
+                results.append(Result(b"", frame.data, can_id, "ISO-TP error", timestamp, str(exc)))
+                continue
+            if payload is None:
+                continue
+            raw = tuple(self._passive_raw.pop(key, ()))
+            if frame.id == self.tx_id:
+                diagnostic = (len(payload) == 3 and payload[0] == 0x22) or payload == TESTER_PRESENT
+                self.pending = payload if not self.pending and diagnostic else b""
+                self._passive_raw_tx = raw
+                self.pending_fd = fd
+                self.deadline = now + self.timeout.value() / 1000
+                continue
+            if not self.pending or fd != self.pending_fd:
+                continue
+            positive = (payload == TESTER_REPLY if self.pending == TESTER_PRESENT
+                        else payload[:3] == b"\x62" + self.pending[1:])
+            if positive:
+                if self.pending != TESTER_PRESENT:
+                    self.positive += 1
+                results.append(Result(self.pending, payload, can_id, "Positive", timestamp,
+                                      raw_tx=self._passive_raw_tx, raw_rx=raw))
+                self.pending = b""
+            elif len(payload) == 3 and payload[:2] == bytes((0x7F, self.pending[0])):
+                nrc = payload[2]
+                self.negative += 1
+                if self.negative_check.isChecked():
+                    results.append(Result(self.pending, payload, can_id, f"NRC {nrc:02X}", timestamp,
+                                          raw_tx=self._passive_raw_tx, raw_rx=raw))
+                if nrc == 0x78:
+                    self.deadline = now + self.extended_timeout.value() / 1000
+                else:
+                    self.pending = b""
+        self.model.append(list(results))
+        self._summary()
+
+    def _poll_socket(self, frames: list[tuple[CanFrame, bool]]) -> None:
+        channel_socket = self._socket
+        if channel_socket is None:
+            return
+        now = time.monotonic()
+        read = self._manual
+        if read is None:
+            if self.tester.isChecked() and now >= self._tester_due and self._session_address is not None:
+                self._start_manual(TESTER_PRESENT, self._session_address)
+            return
+        for frame, tx in frames:
+            if frame.remote or frame.extended != read.extended or type(frame) is not read.frame_type:
+                continue
+            if frame.id == read.tx_id and frame.data:
+                payload = frame.data
+                if (payload.startswith(bytes((len(read.request),)) + read.request)
+                        or payload[0] >> 4 == 3 and read.raw_rx):
+                    if len(read.raw_tx) < MAX_PDU // 7 + 1:
+                        read.raw_tx.append(payload)
+            elif not tx and frame.id == read.rx_id and frame.data:
+                read.saw_rx = True
+                self._capture_raw_response(read, frame, now)
+        try:
+            # One request is outstanding. Ignore unrelated PDUs without monopolizing the UI.
+            for _ in range(32):
+                payload = channel_socket.receive()
+                if payload is None:
+                    break
+                read.saw_rx = True
+                if self._handle_manual_payload(read, payload, now, read.last_rx):
+                    return
+        except OSError as exc:
+            self.model.append([read.result(b"", "Transport error", read.last_rx, str(exc))])
+            self._finish_manual(f"{self._send_message} · transport error: {exc}")
+            return
+        self._check_timeout(read, now)
+
+    def _capture_raw_response(self, read: ManualRead, frame: CanFrame, now: float) -> None:
+        # The socket supplies the decoded PDU; this path only retains its wire representation.
+        data = frame.data
+        kind = data[0] >> 4
+        fd = read.frame_type is CanFdFrame
+        prefix = TESTER_REPLY if read.request == TESTER_PRESENT else read.response_prefix
+        if kind == 0:
+            length, offset = data[0] & 15, 1
+            if fd and len(data) > 8:
+                length, offset = data[1], 2
+            span = data[offset:offset + length]
+            if not (span.startswith(prefix) or span.startswith(bytes((0x7F, read.request[0])))):
+                return
+            read.raw_segmented = False
+        elif kind == 1:
+            if len(data) < 2:
+                return
+            offset = 2 if (data[0] & 15 or data[1]) else 6
+            if not data[offset:].startswith(prefix):
+                return
+            read.raw_segmented = True
+        elif kind != 2 or not read.raw_segmented:
+            return
+        if len(read.raw_rx) < MAX_PDU // 7 + 1:
+            read.raw_rx.append(data)
+        read.last_rx = frame.timestamp_us / 1e6
+        if kind in (1, 2):
+            read.deadline = now + self.timeout.value() / 1000
+
+    def _check_timeout(self, read: ManualRead, now: float) -> None:
+        if now < min(read.deadline, read.hard_deadline):
+            return
+        self.timeouts += 1
+        detail = ("no complete matching UDS response" if read.saw_rx
+                  else "no response from ECU")
+        self.model.append([read.result(b"", "Timeout", read.last_rx, detail)])
+        self._finish_manual(f"{self._send_message} · timeout: {detail}")
+
+    def _observe_manual(self, frames: list[tuple[CanFrame, bool]]) -> None:
+        read = self._manual
+        if read is None:
+            return
+        now = time.monotonic()
+        for frame, tx in frames:
+            if (tx or frame.remote or frame.id != read.rx_id or frame.extended != read.extended
+                    or type(frame) is not read.frame_type or not frame.data):
+                continue
+            read.saw_rx = True
+            kind = frame.data[0] >> 4
+            if kind == 1:
+                if len(frame.data) < 2:
+                    continue
+                offset = 2 if (frame.data[0] & 15 or frame.data[1]) else 6
+                if not frame.data[offset:].startswith(read.response_prefix):
+                    continue
+            elif kind == 2 and not read.receiver.total:
+                continue
+            elif read.receiver.total and kind == 0:
+                continue
+            read.last_rx = frame.timestamp_us / 1e6
+            if len(read.raw_rx) < MAX_PDU // 7 + 1:
+                read.raw_rx.append(frame.data)
+            try:
+                payload = read.receiver.feed(frame.data, read.frame_type is CanFdFrame)
+            except ValueError as exc:
+                self.model.append([read.result(frame.data, "ISO-TP error", read.last_rx, str(exc))])
+                self._finish_manual(f"{self._send_message} · ISO-TP error: {exc}")
+                return
+            if kind == 1:
+                flow = read.frame(b"\x30\x00\x05")
+                if self._submit is None or not self._submit(flow, read.cancelled):
+                    self._finish_manual(f"{self._send_message} · could not send ISO-TP flow control")
+                    return
+                read.raw_tx.append(flow.data)
+            if read.receiver.total:
+                read.deadline = now + self.timeout.value() / 1000
+                continue
+            if payload and self._handle_manual_payload(read, payload, now, read.last_rx):
+                return
+        self._check_timeout(read, now)
+
+    def _handle_manual_payload(self, read: ManualRead, payload: bytes, now: float,
+                               timestamp: float) -> bool:
+        tester = read.request == TESTER_PRESENT
+        positive = payload == TESTER_REPLY if tester else payload.startswith(read.response_prefix)
+        if positive:
+            if not tester:
+                self.positive += 1
+            self.model.append([read.result(payload, "Positive", timestamp,
+                                           self._dtc_summary(read.request, payload))])
+            self._finish_manual(f"{self._send_message} · positive response", keep=True)
+            return True
+        if len(payload) == 3 and payload[:2] == bytes((0x7F, read.request[0])):
+            nrc = payload[2]
+            self.negative += 1
+            self.model.append([read.result(payload, f"NRC {nrc:02X}", timestamp)])
+            if nrc == 0x78:
+                read.deadline = now + self.extended_timeout.value() / 1000
+                read.raw_rx.clear()
+                self.message.setText(f"{self._send_message} · NRC 78: response pending")
+                self._summary()
+            else:
+                self._finish_manual(f"{self._send_message} · ECU returned NRC {nrc:02X}",
+                                    keep=not tester)
+                return True
+        return False
+
+    @staticmethod
+    def _dtc_summary(request: bytes, response: bytes) -> str:
+        if request[0] != 0x19:
+            return ""
+        if len(response) < 3 or (len(response) - 3) % 4:
+            return "Unexpected DTC record length"
+        count = (len(response) - 3) // 4
+        if not count:
+            return "No matching DTCs"
+        codes = ", ".join(f"{response[i:i + 3].hex().upper()} ({response[i + 3]:02X})"
+                          for i in range(3, min(len(response), 3 + 32 * 4), 4))
+        return f"{count} DTCs (code / status): {codes}" + (" …" if count > 32 else "")
+
+    def _show_payload(self, index) -> None:
+        column = index.column()
+        if column not in (REQUEST, *PAYLOAD_COLUMNS):
+            return
+        result = self.model.rows[self.filtered.mapToSource(index).row()]
+        raw = result.raw_tx if column == REQUEST else result.raw_rx
+        if not self.model.masked and raw:
+            render_column = HEX if column == REQUEST else column
+            text = "\n".join(format_payload(frame, render_column) for frame in raw)
+        else:
+            payload = result.request if column == REQUEST else result.response
+            render_column = HEX if column == REQUEST else column
+            width = 24 if column == DECIMAL else 32
+            text = "\n".join(format_payload(payload[i:i + width], render_column)
+                             for i in range(0, len(payload), width))
+        dialog = QDialog(self)
+        dialog.setWindowTitle(COLUMNS[column])
+        viewer = QPlainTextEdit(dialog)
+        viewer.setReadOnly(True)
+        viewer.setFont(mono_font())
+        viewer.setPlainText(text)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(viewer)
+        dialog.resize(780, 500)
+        dialog.exec()
+
+    def export(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export observations", "discovery.csv", "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            self.write_csv(path)
+        except OSError as exc:
+            self.message.setText(str(exc))
+
+    def write_csv(self, path: str) -> None:
+        with open(path, "w", newline="", encoding="utf-8") as output:
+            writer = csv.writer(output)
+            writer.writerow(COLUMNS)
+            writer.writerows(result.csv_cells() for result in self.model.rows)

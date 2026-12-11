@@ -21,10 +21,16 @@ FRAME_ID_ROLE = Qt.ItemDataRole.UserRole + 1
 CHANGED_BYTES_ROLE = Qt.ItemDataRole.UserRole + 2
 DATA_COLUMN = 4
 ASCII_COLUMN = 5
-DESCRIPTION_COLUMN = 6
-COUNT_COLUMN = 7
-CYCLE_COLUMN = 8
+DECIMAL_COLUMN = 6
+DESCRIPTION_COLUMN = 7
+COUNT_COLUMN = 8
+CYCLE_COLUMN = 9
 ASCII_TRANSLATION = bytes(value if 0x20 <= value <= 0x7E else ord(".") for value in range(256))
+DECIMAL_BYTES = tuple(str(value) for value in range(256))
+
+
+def format_decimal(payload: bytes) -> str:
+    return " ".join(DECIMAL_BYTES[value] for value in payload)
 
 
 def _frame_key(frame: CanFrame, tx: bool, channel: str) -> tuple:
@@ -61,7 +67,7 @@ class _Row:
 class TraceModel(QAbstractTableModel):
     descriptions_changed = Signal()
 
-    SCROLL_COLUMNS = ("Time [s]", "Dir", "ID", "DLC", "Data", "ASCII", "Description")
+    SCROLL_COLUMNS = ("Time [s]", "Dir", "ID", "DLC", "Data", "ASCII", "Decimal", "Description")
     FIXED_COLUMNS = SCROLL_COLUMNS + ("Count", "Cycle [ms]")
 
     def __init__(self, max_rows: int = 50_000, parent=None, *,
@@ -269,12 +275,12 @@ class TraceModel(QAbstractTableModel):
                 return self._descriptions.get(row.description_key, "")
             if role == Qt.ItemDataRole.ToolTipRole:
                 return row.channel or None
-        if col == ASCII_COLUMN:
-            if role == Qt.ItemDataRole.DisplayRole:
-                return f.data.translate(ASCII_TRANSLATION).decode("ascii")
-            if role == Qt.ItemDataRole.ToolTipRole and f.data:
-                text = f.data.translate(ASCII_TRANSLATION).decode("ascii")
-                return f"<pre>{escape(text)}</pre>"
+        if col in (ASCII_COLUMN, DECIMAL_COLUMN) and role in (Qt.ItemDataRole.DisplayRole,
+                                                              Qt.ItemDataRole.ToolTipRole):
+            text = (f.data.translate(ASCII_TRANSLATION).decode("ascii") if col == ASCII_COLUMN
+                    else format_decimal(f.data))
+            return text if role == Qt.ItemDataRole.DisplayRole else (
+                f"<pre>{escape(text)}</pre>" if text else None)
         if role == Qt.ItemDataRole.DisplayRole:
             if col == 0:
                 return f"{(row.ts_us - (self._t0 or 0)) / 1e6:.6f}"

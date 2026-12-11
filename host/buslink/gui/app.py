@@ -7,6 +7,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from threading import Event
 
 from PySide6.QtCore import QPersistentModelIndex, QSignalBlocker, QSize, Qt, QThread, QTimer
 from PySide6.QtGui import QAction, QIcon, QKeySequence
@@ -18,9 +19,10 @@ from .. import __version__
 from .. import protocol as p
 from ..device import Device, DeviceError
 from ..logfile import open_writer
-from ..socketcan import URL_PREFIX, SocketCanDevice, available_channels
+from ..socketcan import URL_PREFIX, CanFdFrame, SocketCanDevice, available_channels
 from ..transport import SIM_URL, list_ports
 from .can_config import CanConfig, ConnectionSettings
+from .discovery import DiscoveryPanel
 from .lin import LinPanel
 from .theme import THEMES, apply_theme, mono_font, toggle_icon
 from .trace import (DATA_COLUMN, DESCRIPTION_COLUMN, TraceDataDelegate, TraceDescriptionDelegate,
@@ -105,6 +107,7 @@ class MainWindow(QMainWindow):
 
         self.sender = SenderThread(self)
         self.sender.error.connect(self.show_problem)
+        self.sender.error.connect(self.discovery.transport_error)
         self.sender.start()
 
         self._ui_timer = QTimer(self)
@@ -233,6 +236,11 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(split, "CAN")
         tabs.addTab(self.lin, "LIN")
+        self.discovery = DiscoveryPanel(submit=self._submit_discovery_frame,
+                                        can_read=self._can_send_discovery,
+                                        masked=self._can_config.discovery_masked)
+        self.discovery.mask_changed.connect(self._remember_discovery_mask)
+        tabs.addTab(self.discovery, "Discovery")
         self.theme_button = QToolButton(tabs)
         self.theme_button.setObjectName("theme-toggle")
         self.theme_button.setFixedSize(28, 26)
@@ -287,7 +295,7 @@ class MainWindow(QMainWindow):
 
     def _size_columns(self) -> None:
         hdr = self.trace_view.horizontalHeader()
-        widths = (110, 60, 90, 40, 260, 180, 200, 70, 80)
+        widths = (110, 60, 90, 40, 260, 150, 155, 200, 70, 80)
         for col in range(self.trace.columnCount()):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.trace_view.setColumnWidth(col, widths[col])
@@ -463,6 +471,7 @@ class MainWindow(QMainWindow):
         self._set_connected(True)
 
     def disconnect_device(self) -> None:
+        self.discovery.stop("Disconnected")
         if self._socketcan_connect is not None:
             self._connect_cancelled = True
             self._socketcan_connect.requestInterruption()
@@ -496,6 +505,11 @@ class MainWindow(QMainWindow):
         self.refresh_btn.setEnabled(not pending)
         self.transmit.enabled_for_sending = connected
         self.transmit.fd = isinstance(self.device, SocketCanDevice) and self.device.fd
+        writable = connected and (isinstance(self.device, SocketCanDevice)
+                                  or self.mode.currentData() != p.CanMode.LISTEN_ONLY)
+        frame_type = (CanFdFrame if self.transmit.fd else p.CanFrame) if writable else None
+        channel = self.device.channel if isinstance(self.device, SocketCanDevice) else None
+        self.discovery.set_read_connection(frame_type, channel)
         self._update_interface_controls()
 
     def _update_interface_controls(self) -> None:
@@ -525,6 +539,23 @@ class MainWindow(QMainWindow):
         self.st_state.setText(f"<span style='color:{color}'>●</span> "
                               f"{status.state.name.replace('_', ' ').lower()} "
                               f"· TEC {status.tec} · REC {status.rec}")
+
+    def _remember_discovery_mask(self, masked: bool) -> None:
+        self._can_config.discovery_masked = masked
+        self._schedule_config_save()
+
+    def _can_send_discovery(self, frame: p.CanFrame) -> bool:
+        if isinstance(self.device, SocketCanDevice) and not self.device.connected:
+            return False
+        if self._can_status is not None and self._can_status.state == p.CanState.BUS_OFF:
+            return False
+        if self.transmit.has_cyclic_frame(frame):
+            self.show_problem("Stop cyclic TX on this CAN ID before reading UDS")
+            return False
+        return self.device is not None
+
+    def _submit_discovery_frame(self, frame: p.CanFrame, cancelled: Event) -> bool:
+        return self.sender.submit(frame, cancelled)
 
     def _submit_frame(self, frame: p.CanFrame) -> None:
         if not self.sender.submit(frame):
@@ -565,6 +596,7 @@ class MainWindow(QMainWindow):
                 self.show_problem(problem)
         frames, lin_events = [], []
         status = None
+        bus_off = False
         inbox = self._inbox
         while inbox:
             msg = inbox.popleft()
@@ -579,6 +611,7 @@ class MainWindow(QMainWindow):
                 lin_events.append(msg)
             elif isinstance(msg, p.CanStatus):
                 status = msg
+                bus_off |= msg.state == p.CanState.BUS_OFF
         if self._log_writer:
             for frame, tx in frames:
                 self._log_writer.write(frame, tx)
@@ -592,6 +625,9 @@ class MainWindow(QMainWindow):
             visible_rows = self.trace_filter.rowCount()
             if visible_rows and last_row is not None and last_row.row() != visible_rows - 1:
                 self.trace_view.scrollToBottom()
+        if bus_off:
+            self.discovery.stop("CAN bus-off")
+        self.discovery.observe(frames)
         self.trace.refresh_highlights()
         self.lin.add_events(lin_events)
         if status:

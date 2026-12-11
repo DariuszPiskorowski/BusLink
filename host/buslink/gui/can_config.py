@@ -100,6 +100,7 @@ class CanConfig:
         self.tx_frames: list[TxDefinition] = []
         self.connection = ConnectionSettings()
         self.theme = DEFAULT_THEME
+        self.discovery_masked = True
         self.descriptions: dict[DescriptionKey, str] = {}
         self.legacy_descriptions: list[dict] = []
         self.needs_migration = False
@@ -137,6 +138,8 @@ class CanConfig:
             descriptions[key] = description
         name = raw.get("theme", DEFAULT_THEME)
         self.theme = name if name in THEME_NAMES else DEFAULT_THEME
+        masked = raw.get("discovery_masked", True)
+        self.discovery_masked = masked if isinstance(masked, bool) else True
         self.tx_frames = frames
         self.connection = connection
         self.descriptions.update(descriptions)
@@ -151,6 +154,7 @@ class CanConfig:
             "version": SCHEMA_VERSION,
             "connection": asdict(self.connection),
             "theme": self.theme,
+            "discovery_masked": self.discovery_masked,
             "tx_frames": [asdict(row) for row in tx_frames],
             "trace_descriptions": [
                 {**asdict(key), "payload": key.payload.hex(" ").upper(), "description": text}

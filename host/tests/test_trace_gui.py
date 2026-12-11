@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
 from buslink.gui.app import MainWindow
 from buslink.gui.theme import THEMES, apply_theme
 from buslink.gui.trace import (ASCII_COLUMN, CHANGED_BYTES_ROLE, COUNT_COLUMN,
-                               CYCLE_COLUMN, DATA_COLUMN, DESCRIPTION_COLUMN,
+                               CYCLE_COLUMN, DATA_COLUMN, DECIMAL_COLUMN, DESCRIPTION_COLUMN,
                                TraceFilter, TraceModel)
 from buslink.protocol import CanFrame, CanRx, CanTxDone
 from buslink.socketcan import CanFdFrame
@@ -163,7 +163,7 @@ def test_trace_controls_record_and_render_only_changed_byte(app, tmp_path, theme
         assert proxy.rowCount() == win.trace.rowCount()
         win.filter_id.setText("7DF")
         win.fixed_btn.click()
-        assert proxy.columnCount() == 9
+        assert proxy.columnCount() == 10
         win._inbox.extend([CanRx(CanFrame(0x7DF, b"\x01")),
                            CanRx(CanFrame(0x7DF, b"\x02"))])
         win._drain()
@@ -228,7 +228,7 @@ def test_ascii_updates_with_trace_payload_and_filter(app, fixed):
     proxy.set_can_id(0x123)
     headers = [proxy.headerData(col, Qt.Orientation.Horizontal)
                for col in range(proxy.columnCount())]
-    assert headers[DATA_COLUMN:DESCRIPTION_COLUMN + 1] == ["Data", "ASCII", "Description"]
+    assert headers[DATA_COLUMN:DESCRIPTION_COLUMN + 1] == ["Data", "ASCII", "Decimal", "Description"]
 
     trace.add_frames([(CanFrame(0x123, b" A"), False), (CanFrame(0x456, b"hidden"), False)])
     assert proxy.index(0, ASCII_COLUMN).data() == " A"
@@ -239,3 +239,19 @@ def test_ascii_updates_with_trace_payload_and_filter(app, fixed):
     last = proxy.rowCount() - 1
     assert proxy.index(last, DATA_COLUMN).data(CHANGED_BYTES_ROLE) == (0, 1)
     assert proxy.index(last, DESCRIPTION_COLUMN).data() == ""
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_decimal_classic_fd_and_empty_payload(app, fixed):
+    model = TraceModel()
+    model.set_fixed(fixed)
+    model.add_frames([(CanFrame(0x123, bytes([0, 9, 127, 128, 255])), False)])
+    assert model.index(0, DECIMAL_COLUMN).data() == "0 9 127 128 255"
+    model.add_frames([(CanFrame(0x123, remote=True, dlc=8), False)])
+    assert model.index(model.rowCount() - 1, DECIMAL_COLUMN).data() == ""
+    data = bytes(range(192, 256))
+    model.add_frames([(CanFdFrame(0x123, data), False)])
+    expected = " ".join(map(str, data))
+    index = model.index(model.rowCount() - 1, DECIMAL_COLUMN)
+    assert index.data() == expected
+    assert index.data(Qt.ItemDataRole.ToolTipRole) == f"<pre>{expected}</pre>"

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import queue
 import time
+from threading import Event
 
 from PySide6.QtCore import QSignalBlocker, QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (QHBoxLayout, QHeaderView, QPushButton, QTableWidget,
@@ -21,16 +22,16 @@ class SenderThread(QThread):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._queue: queue.Queue[tuple[Device | SocketCanDevice, CanFrame]] = queue.Queue(maxsize=1000)
+        self._queue: queue.Queue[tuple[Device | SocketCanDevice, CanFrame, Event | None]] = queue.Queue(maxsize=1000)
         self._running = True
         self.device: Device | SocketCanDevice | None = None
 
-    def submit(self, frame: CanFrame) -> bool:
+    def submit(self, frame: CanFrame, cancelled: Event | None = None) -> bool:
         dev = self.device
         if dev is None:
             return False
         try:
-            self._queue.put_nowait((dev, frame))
+            self._queue.put_nowait((dev, frame, cancelled))
             return True
         except queue.Full:
             return False
@@ -38,10 +39,10 @@ class SenderThread(QThread):
     def run(self) -> None:
         while self._running:
             try:
-                dev, frame = self._queue.get(timeout=0.1)
+                dev, frame, cancelled = self._queue.get(timeout=0.1)
             except queue.Empty:
                 continue
-            if dev is not self.device:
+            if dev is not self.device or (cancelled is not None and cancelled.is_set()):
                 continue
             try:
                 dev.send(frame)
@@ -200,6 +201,18 @@ class TransmitPanel(QWidget):
         if rtr:
             return CanFrame(can_id, extended=ext, remote=True, dlc=len(data))
         return CanFrame(can_id, data, ext)
+
+    def has_cyclic_frame(self, frame: CanFrame) -> bool:
+        for row in range(self.table.rowCount()):
+            if self.table.item(row, COL_ACTIVE).checkState() != Qt.CheckState.Checked:
+                continue
+            try:
+                cyclic = self.frame_at(row)
+            except ValueError:
+                continue
+            if (cyclic.id, cyclic.extended) == (frame.id, frame.extended):
+                return True
+        return False
 
     # ------------------------------------------------------------ sending
 
