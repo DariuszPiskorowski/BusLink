@@ -33,7 +33,8 @@ can1  7AE   [8]  21 04 05 06 55 55 55 55
 (5.0) can1 744#032249ACAAAAAAAA
 (5.1) can1 7AE#066249AC05010455
 """
-    assert read_candump(log.splitlines(), ADDRESS) == {0x49AC, 0x49AE}
+    assert read_candump(log.splitlines(), ADDRESS) == {0x49AC: bytes.fromhex("05 01 04"),
+                                                    0x49AE: bytes.fromhex("01 02 03 04 05 06")}
 
 
 def test_candump_accepts_29_bit_can_fd():
@@ -42,7 +43,7 @@ def test_candump_accepts_29_bit_can_fd():
         "(2) can1 1BFE2201##1000C62497C0102030405060708095555",
     ]
     address = DiagnosticAddress("can1", 0x1BFE2200, 0x1BFE2201, True)
-    assert read_candump(log, address) == {0x497C}
+    assert read_candump(log, address) == {0x497C: bytes(range(1, 10))}
 
 
 def test_multiple_libraries_keep_comments_and_refuse_overwrite(tmp_path):
@@ -82,6 +83,6 @@ def test_discovery_libraries_keep_same_can_ids_separate_between_connections():
             ])
             panel.stop()
             panel._save_observed_dids()
-            selected.assert_called_with(ADDRESS, {did}, "Discovery")
+            selected.assert_called_with(ADDRESS, {did: b"\x01"}, "Discovery")
     send.assert_not_called()
     assert panel.model.rowCount() == 2

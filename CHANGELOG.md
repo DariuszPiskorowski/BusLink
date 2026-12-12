@@ -9,6 +9,11 @@ published until a release has been made from it (see `docs/ci.md`).
 
 ### Added
 
+- Discovery: DID sweep (`0x22` over a DID range) that stores every positive answer with its data
+  in a DID library, adds to an existing library or creates a new one, and can refresh the values
+  of known DIDs; a library window to view values, edit descriptions and export the library as
+  text; buttons to open the DID library folder. See `host/README.md`.
+
 - GitHub Actions CI: host package tests on Ubuntu x64 and native Windows x64/ARM64, protocol
   core CTest and vector consistency, firmware build from source with ELF/BIN/HEX validation,
   Windows bundle builds with architecture and GUI start checks (binaries withheld), and a

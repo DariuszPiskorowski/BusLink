@@ -1,4 +1,4 @@
-"""Passive CAN observation and one-shot diagnostic reads."""
+"""Passive CAN observation, one-shot diagnostic reads and DID sweeps."""
 from __future__ import annotations
 
 import csv
@@ -11,14 +11,18 @@ from pathlib import Path
 from threading import Event
 from typing import Callable
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QStandardPaths, Qt, Signal
+from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QStandardPaths, Qt,
+                            QTimer, QUrl, Signal)
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QTableView,
                                QVBoxLayout, QWidget)
 
 from ..protocol import CanFrame
 from ..socketcan import CanFdFrame
-from .did_library import DiagnosticAddress, confirmed_did, read_candump, save_library
+from .did_library import (DiagnosticAddress, add_to_library, confirmed_did, library_dids, read_candump,
+                          save_library)
+from .did_library_view import DidLibraryDialog
 from .isotp_socket import IsoTpReceiver, IsoTpSocket, MAX_PDU
 from .theme import mono_font
 from .trace import ASCII_TRANSLATION, format_decimal
@@ -31,6 +35,25 @@ MAX_RESULT_BYTES = 8 * MAX_PDU
 TESTER_PRESENT = bytes.fromhex("3E 00")
 TESTER_REPLY = bytes.fromhex("7E 00")
 TESTER_INTERVAL = 2.0
+READ_MODE, SWEEP_MODE = 2, 3
+SWEEP_POLL_MS = 5
+SWEEP_FIRST_SILENT = 3      # no answer to the first requests: wrong IDs or ECU offline
+SWEEP_MAX_SILENT = 100      # consecutive timeouts later in the sweep: ECU stopped answering
+SWEEP_BUSY_DELAY = 0.2      # NRC 21 busyRepeatRequest: retry the same DID after this delay
+SWEEP_MAX_RETRIES = 10
+# The service itself is refused, so no other DID can succeed in this session.
+SWEEP_NEW, SWEEP_RANGE, SWEEP_KNOWN = range(3)
+SWEEP_SCOPES = ("Range, skip DIDs already in library", "Range, re-read known DIDs too",
+                "Only DIDs in library (refresh values)")
+SWEEP_FATAL_NRC = {0x11: "service 22 not supported", 0x7F: "service 22 not supported in active session"}
+
+
+def did_library_folder() -> Path:
+    """Default folder for DID libraries (created on first use)."""
+    folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+    folder = folder / "did-libraries"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
 
 
 def format_payload(payload: bytes, column: int) -> str:
@@ -100,6 +123,7 @@ class ResultsModel(QAbstractTableModel):
         self.rows: deque[Result] = deque()
         self.payload_bytes = 0
         self.masked = True
+        self.dropped = 0  # rows discarded to stay within MAX_ROWS / MAX_RESULT_BYTES
 
     def append(self, results: list[Result]) -> None:
         retained = deque()
@@ -120,6 +144,7 @@ class ResultsModel(QAbstractTableModel):
                 break
             drop += 1
             remaining_bytes -= row.size
+        self.dropped += drop + len(results) - len(retained)
         if drop:
             self.beginRemoveRows(QModelIndex(), 0, drop - 1)
             for _ in range(drop):
@@ -196,6 +221,31 @@ class ManualRead:
                       tuple(self.raw_tx), tuple(self.raw_rx))
 
 
+@dataclass
+class DidSweep:
+    """ReadDataByIdentifier over a DID range; positive answers go straight into a library."""
+    address: tuple[int, int, bool]
+    library: Path
+    targets: list[int]
+    index: int = 0
+    current: int | None = None
+    outcome: str | None = None
+    retries: int = 0
+    resume_at: float = 0.0
+    answered: bool = False
+    silent: int = 0
+    confirmed: int = 0
+    added: int = 0
+
+    @property
+    def next_did(self) -> int | None:
+        return self.targets[self.index] if self.index < len(self.targets) else None
+
+    @property
+    def request(self) -> bytes | None:
+        return None if self.current is None else b"\x22" + self.current.to_bytes(2, "big")
+
+
 class DiscoveryPanel(QWidget):
     """Keep passive capture separate from explicitly requested reads."""
 
@@ -220,6 +270,11 @@ class DiscoveryPanel(QWidget):
         self._passive_raw_tx: tuple[bytes, ...] = ()
         self._read_frame_type: type[CanFrame] | None = None
         self._manual: ManualRead | None = None
+        self._sweep: DidSweep | None = None
+        self._sweep_library: Path | None = None
+        self._sweep_timer = QTimer(self)
+        self._sweep_timer.setInterval(SWEEP_POLL_MS)
+        self._sweep_timer.timeout.connect(lambda: self.observe([]))
         self._passive_address = ("7E0", "7E8", False)
         self._manual_address = ("", "", False)
         self._manual_mode = False
@@ -229,7 +284,8 @@ class DiscoveryPanel(QWidget):
         self.receivers: dict[tuple[int, bool], IsoTpReceiver] = {}
         self.positive = self.negative = self.timeouts = 0
         self.mode = QComboBox()
-        self.mode.addItems(["UDS / ISO-TP (passive)", "Raw CAN (passive)", "Read one UDS value"])
+        self.mode.addItems(["UDS / ISO-TP (passive)", "Raw CAN (passive)", "Read one UDS value",
+                            "Sweep DIDs (0x22) to library"])
         self.request_id = QLineEdit("7E0")
         self.response_id = QLineEdit("7E8")
         self.extended = QCheckBox("29-bit")
@@ -239,6 +295,15 @@ class DiscoveryPanel(QWidget):
         self.parameter = QLineEdit()
         self.parameter.setPlaceholderText("DID (49 7C) or DTC mask (FF)")
         self.read_button = QPushButton("Send one read")
+        self.sweep_from = QLineEdit("0000")
+        self.sweep_to = QLineEdit("FFFF")
+        for field in (self.sweep_from, self.sweep_to):
+            field.setMaximumWidth(70)
+            field.setMaxLength(4)
+        self.sweep_scope = QComboBox()
+        self.sweep_scope.addItems(SWEEP_SCOPES)
+        self.sweep_button = QPushButton("Start sweep…")
+        self.sweep_button.clicked.connect(self.start_sweep)
         self.timeout = QSpinBox()
         self.timeout.setRange(50, 60_000)
         self.timeout.setValue(1000)
@@ -266,6 +331,12 @@ class DiscoveryPanel(QWidget):
         export.clicked.connect(self.export)
         save_dids.clicked.connect(self._save_observed_dids)
         import_dids.clicked.connect(self._import_dids)
+        self.edit_library = QPushButton("DID library…")
+        self.edit_library.setToolTip("View stored values, edit descriptions and export the complete library as text")
+        self.edit_library.clicked.connect(self.open_library_editor)
+        self.open_libraries = QPushButton("Open DID folder")
+        self.open_libraries.setToolTip(str(did_library_folder()))
+        self.open_libraries.clicked.connect(self.open_library_folder)
         self.summary = QLabel()
         self.message = QLabel("Receive-only observation of existing traffic")
         self.model = ResultsModel(self)
@@ -300,8 +371,19 @@ class DiscoveryPanel(QWidget):
         read_layout.addWidget(self.tester)
         read_layout.addStretch()
         layout.addWidget(self.read_controls)
+        self.sweep_controls = QWidget()
+        sweep_layout = QHBoxLayout(self.sweep_controls)
+        sweep_layout.setContentsMargins(0, 0, 0, 0)
+        for label, field in (("DID from (hex)", self.sweep_from), ("to", self.sweep_to)):
+            sweep_layout.addWidget(QLabel(label))
+            sweep_layout.addWidget(field)
+        sweep_layout.addWidget(self.sweep_scope)
+        sweep_layout.addWidget(self.sweep_button)
+        sweep_layout.addStretch()
+        layout.addWidget(self.sweep_controls)
         actions = QHBoxLayout()
-        for widget in (self.start_button, self.pause_button, self.stop_button, self.negative_check, self.mask, export, save_dids, import_dids):
+        for widget in (self.start_button, self.pause_button, self.stop_button, self.negative_check, self.mask, export, save_dids, import_dids,
+                       self.edit_library, self.open_libraries):
             actions.addWidget(widget)
         actions.addStretch()
         layout.addLayout(actions)
@@ -312,7 +394,7 @@ class DiscoveryPanel(QWidget):
         self._summary()
 
     def _change_mode(self) -> None:
-        manual = self.mode.currentIndex() == 2
+        manual = self.mode.currentIndex() >= READ_MODE
         if manual != self._manual_mode:
             address = self.request_id.text(), self.response_id.text(), self.extended.isChecked()
             if manual:
@@ -325,8 +407,11 @@ class DiscoveryPanel(QWidget):
             self.response_id.setText(rx_id)
             self.extended.setChecked(extended)
             self._manual_mode = manual
-        self.message.setText("Enter CAN IDs and a read-only UDS service" if manual
-                             else "Receive-only observation of existing traffic")
+        if self.mode.currentIndex() == SWEEP_MODE:
+            self.message.setText("Reads every DID in the range with 0x22; positive answers are added to a library")
+        else:
+            self.message.setText("Enter CAN IDs and a read-only UDS service" if manual
+                                 else "Receive-only observation of existing traffic")
         self._controls()
 
     def _mask_changed(self, masked: bool) -> None:
@@ -351,18 +436,24 @@ class DiscoveryPanel(QWidget):
         self._controls()
 
     def _controls(self) -> None:
-        busy = self.running or self._manual is not None
+        sweeping = self._sweep is not None
+        sweep_mode = self.mode.currentIndex() == SWEEP_MODE
+        busy = self.running or self._manual is not None or sweeping
         self.start_button.setVisible(not self._manual_mode)
         self.start_button.setEnabled(not busy)
-        self.pause_button.setVisible(not self._manual_mode)
-        self.pause_button.setEnabled(self.running)
+        self.pause_button.setVisible(not self._manual_mode or sweep_mode)
+        self.pause_button.setEnabled(self.running or sweeping)
         self.stop_button.setEnabled(busy or self._socket is not None)
         self.pause_button.setText("Resume" if self.paused else "Pause")
-        self.read_controls.setVisible(self._manual_mode)
+        self.read_controls.setVisible(self._manual_mode and not sweep_mode)
+        self.sweep_controls.setVisible(sweep_mode)
         self.tester.setEnabled(self._channel is not None and not busy and self._socket is None)
         self.read_button.setEnabled(not busy and self._read_frame_type is not None)
+        # Clickable whenever no request is in flight: start_sweep says what is missing.
+        self.sweep_button.setEnabled(self._manual is None and not sweeping)
         for field in (self.mode, self.request_id, self.response_id, self.extended,
-                      self.timeout, self.extended_timeout, self.sid, self.parameter):
+                      self.timeout, self.extended_timeout, self.sid, self.parameter,
+                      self.sweep_from, self.sweep_to, self.sweep_scope):
             field.setEnabled(not busy and (self._socket is None
                              or field not in (self.mode, self.request_id, self.response_id, self.extended)))
 
@@ -380,14 +471,18 @@ class DiscoveryPanel(QWidget):
             raise ValueError("Request and response CAN IDs must be different")
         return tx_id, rx_id, extended
 
+    def _physical_address(self) -> tuple[int, int, bool]:
+        tx_id, rx_id, extended = address = self._address()
+        if tx_id == 0x7DF or (extended and tx_id & 0x1FFF0000 == 0x18DB0000):
+            raise ValueError("Enter the ECU's physical request ID")
+        return address
+
     def read_once(self) -> None:
         if (not self._manual_mode or self._manual is not None or self.running
-                or self._read_frame_type is None):
+                or self._sweep is not None or self._read_frame_type is None):
             return
         try:
-            tx_id, rx_id, extended = self._address()
-            if tx_id == 0x7DF or (extended and tx_id & 0x1FFF0000 == 0x18DB0000):
-                raise ValueError("Enter the ECU's physical request ID")
+            tx_id, rx_id, extended = self._physical_address()
             sid, parameter = self.sid.text().strip().upper(), self.parameter.text().strip()
             if sid == "22" and re.fullmatch(r"[0-9a-fA-F]{2}\s*[0-9a-fA-F]{2}", parameter):
                 request = b"\x22" + bytes.fromhex(parameter)
@@ -453,7 +548,7 @@ class DiscoveryPanel(QWidget):
         if self._manual is not None:
             self._manual.cancelled.set()
             self._manual = None
-        if not keep or not self.tester.isChecked():
+        if not keep or not (self.tester.isChecked() or self._sweep is not None):
             self._close_socket()
         self.message.setText(message)
         self._controls()
@@ -487,6 +582,14 @@ class DiscoveryPanel(QWidget):
         self._passive_raw_tx = ()
 
     def toggle_pause(self) -> None:
+        if self._sweep is not None:
+            self.paused = not self.paused
+            if self.paused:
+                sweep = self._sweep
+                at = sweep.next_did if sweep.current is None else sweep.current
+                self.message.setText("Sweep paused" + ("" if at is None else f" at DID {at:04X}"))
+            self._controls()
+            return
         if self.running:
             self.paused = not self.paused
             self._reset_transaction()
@@ -496,6 +599,8 @@ class DiscoveryPanel(QWidget):
     def stop(self, reason: str = "Stopped") -> None:
         if self._manual is not None or self._socket is not None:
             self._finish_manual(reason)
+        if self._sweep is not None:
+            self._end_sweep(reason)
         if self.running:
             self.running = self.paused = False
             self._reset_transaction()
@@ -503,11 +608,13 @@ class DiscoveryPanel(QWidget):
             self._controls()
 
     def observe(self, frames: list[tuple[CanFrame, bool]]) -> None:
-        if self._socket is not None:
-            self._poll_socket(frames)
-            return
-        if self._manual is not None:
-            self._observe_manual(frames)
+        if self._socket is not None or self._manual is not None or self._sweep is not None:
+            if self._socket is not None:
+                self._poll_socket(frames)
+            elif self._manual is not None:
+                self._observe_manual(frames)
+            if self._sweep is not None:
+                self._advance_sweep(time.monotonic())
             return
         if not self.running or self.paused:
             return
@@ -584,7 +691,8 @@ class DiscoveryPanel(QWidget):
         now = time.monotonic()
         read = self._manual
         if read is None:
-            if self.tester.isChecked() and now >= self._tester_due and self._session_address is not None:
+            if (self.tester.isChecked() and self._sweep is None and now >= self._tester_due
+                    and self._session_address is not None):
                 self._start_manual(TESTER_PRESENT, self._session_address)
             return
         for frame, tx in frames:
@@ -649,8 +757,12 @@ class DiscoveryPanel(QWidget):
         self.timeouts += 1
         detail = ("no complete matching UDS response" if read.saw_rx
                   else "no response from ECU")
-        self.model.append([read.result(b"", "Timeout", read.last_rx, detail)])
-        self._finish_manual(f"{self._send_message} · timeout: {detail}")
+        sweep = self._sweep_for(read)
+        if sweep is not None:
+            sweep.outcome = "timeout"
+        if sweep is None or self.negative_check.isChecked():
+            self.model.append([read.result(b"", "Timeout", read.last_rx, detail)])
+        self._finish_manual(f"{self._send_message} · timeout: {detail}", keep=sweep is not None)
 
     def _observe_manual(self, frames: list[tuple[CanFrame, bool]]) -> None:
         read = self._manual
@@ -705,12 +817,20 @@ class DiscoveryPanel(QWidget):
             result = read.result(payload, "Positive", timestamp, self._dtc_summary(read.request, payload))
             self.model.append([replace(result, source=self._capture_source(read.tx_id, read.rx_id,
                                                                             read.extended))])
+            sweep = self._sweep_for(read)
+            if sweep is not None:
+                self._record_sweep_hit(sweep, payload)
             self._finish_manual(f"{self._send_message} · positive response", keep=True)
             return True
         if len(payload) == 3 and payload[:2] == bytes((0x7F, read.request[0])):
             nrc = payload[2]
             self.negative += 1
-            self.model.append([read.result(payload, f"NRC {nrc:02X}", timestamp)])
+            sweep = self._sweep_for(read)
+            if sweep is None or (self.negative_check.isChecked() and nrc != 0x31):
+                self.model.append([read.result(payload, f"NRC {nrc:02X}", timestamp)])
+            if sweep is not None and nrc != 0x78:
+                sweep.outcome = ("retry" if nrc == 0x21 else f"fatal:NRC {nrc:02X}, {SWEEP_FATAL_NRC[nrc]}"
+                                 if nrc in SWEEP_FATAL_NRC else "negative")
             if nrc == 0x78:
                 read.deadline = now + self.extended_timeout.value() / 1000
                 read.raw_rx.clear()
@@ -721,6 +841,137 @@ class DiscoveryPanel(QWidget):
                                     keep=not tester)
                 return True
         return False
+
+    # --- DID sweep -------------------------------------------------------------------------
+
+    def start_sweep(self) -> None:
+        if self._sweep is not None or self._manual is not None:
+            return
+        if self._read_frame_type is None:
+            self.message.setText("Connect a CAN interface first (the USB adapter must not be in Listen-only "
+                                 "mode), then start the sweep")
+            return
+        if self.running:
+            self.stop("Passive monitoring stopped for the sweep")
+        try:
+            address = self._physical_address()
+            bounds = [field.text().strip() for field in (self.sweep_from, self.sweep_to)]
+            if not all(re.fullmatch(r"[0-9a-fA-F]{1,4}", bound) for bound in bounds):
+                raise ValueError("Enter the DID range as hex, for example 0000 to FFFF")
+            first, last = (int(bound, 16) for bound in bounds)
+            if first > last:
+                raise ValueError("The first DID must not be above the last DID")
+            library = self._ask_sweep_library()
+            if library is None:
+                return
+            known = library_dids(library, self._library_address(address))
+        except (OSError, ValueError) as exc:
+            self.message.setText(str(exc))
+            return
+        scope = self.sweep_scope.currentIndex()
+        if scope == SWEEP_KNOWN:
+            targets = sorted(did for did in known if first <= did <= last)
+        else:
+            targets = [did for did in range(first, last + 1) if scope == SWEEP_RANGE or did not in known]
+        self._sweep_library = library
+        if not targets:
+            self.message.setText(f"Nothing to read: no DIDs of {library.name} in {first:04X}–{last:04X}"
+                                 if scope == SWEEP_KNOWN else "Every DID in this range is already in the library")
+            return
+        self._sweep = DidSweep(address, library, targets)
+        self.paused = False
+        self._sweep_timer.start()
+        self._controls()
+        self._advance_sweep(time.monotonic())
+
+    def _ask_sweep_library(self) -> Path | None:
+        """Pick an existing library to extend or type a new name to create one."""
+        if self._sweep_library is not None:
+            start = self._sweep_library
+        else:
+            start = did_library_folder()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "DID library: pick an existing file to add to, or enter a new name", str(start),
+            "JSON (*.json)", options=QFileDialog.Option.DontConfirmOverwrite)
+        if not path:
+            return None
+        target = Path(path)
+        return target if target.suffix.lower() == ".json" else target.with_name(target.name + ".json")
+
+    def _library_address(self, address: tuple[int, int, bool]) -> DiagnosticAddress:
+        return DiagnosticAddress(self._capture_channel, *address)
+
+    def _sweep_for(self, read: ManualRead) -> DidSweep | None:
+        sweep = self._sweep
+        return sweep if sweep is not None and read.request == sweep.request else None
+
+    def _record_sweep_hit(self, sweep: DidSweep, response: bytes) -> None:
+        sweep.outcome = "positive"
+        sweep.confirmed += 1
+        try:
+            # Written on every hit so an interrupted sweep keeps everything found so far.
+            sweep.added += add_to_library(sweep.library, self._library_address(sweep.address),
+                                          {sweep.current: response[3:]}, "sweep")
+        except (OSError, ValueError) as exc:
+            sweep.outcome = f"fatal:could not update {sweep.library.name}: {exc}"
+
+    def _advance_sweep(self, now: float) -> None:
+        sweep = self._sweep
+        if sweep is None or self._manual is not None:
+            return
+        if sweep.current is not None:
+            outcome, sweep.outcome = sweep.outcome, None
+            if outcome is None:
+                self._end_sweep(f"Stopped at DID {sweep.current:04X} ({self.message.text()})")
+                return
+            if outcome.startswith("fatal:"):
+                self._end_sweep(f"Stopped at DID {sweep.current:04X}: {outcome[6:]}")
+                return
+            if outcome == "retry" and sweep.retries < SWEEP_MAX_RETRIES:
+                sweep.retries += 1
+                sweep.resume_at = now + SWEEP_BUSY_DELAY
+                sweep.current = None
+                return
+            if outcome == "timeout":
+                sweep.silent += 1
+                if not sweep.answered and sweep.silent >= SWEEP_FIRST_SILENT:
+                    self._end_sweep("Stopped: the ECU did not answer, check the CAN IDs and bit rate")
+                    return
+                if sweep.silent >= SWEEP_MAX_SILENT:
+                    self._end_sweep(f"Stopped at DID {sweep.current:04X}: "
+                                    f"no answer to {SWEEP_MAX_SILENT} requests in a row")
+                    return
+            else:
+                sweep.answered = True
+                sweep.silent = 0
+            sweep.index += 1
+            sweep.current = None
+            sweep.retries = 0
+        if self.paused or now < sweep.resume_at:
+            return
+        if sweep.next_did is None:
+            self._end_sweep("Sweep finished")
+            return
+        sweep.current = sweep.next_did
+        self._start_manual(sweep.request, sweep.address)
+        if self._manual is not None:
+            self.message.setText(f"Sweeping DID {sweep.current:04X} ({sweep.index}/{len(sweep.targets)}) · "
+                                 f"answered {sweep.confirmed} · new in {sweep.library.name}: {sweep.added}")
+
+    def _end_sweep(self, reason: str) -> None:
+        sweep, self._sweep = self._sweep, None
+        self._sweep_timer.stop()
+        self.paused = False
+        if self._manual is not None:
+            self._finish_manual(reason)
+        elif not self.tester.isChecked():
+            self._close_socket()
+        if sweep is not None:
+            reason = (f"{reason} · read {sweep.index} of {len(sweep.targets)} DIDs · "
+                      f"{sweep.confirmed} answered · {sweep.added} new saved to {sweep.library.name}")
+        self.message.setText(reason)
+        self._controls()
+        self._summary()
 
     @staticmethod
     def _dtc_summary(request: bytes, response: bytes) -> str:
@@ -766,7 +1017,7 @@ class DiscoveryPanel(QWidget):
             session, address = self._capture_source(*self._address())
             if not address.channel:
                 raise ValueError("Connect an interface and capture DID responses first")
-            dids = {did for row in self.model.rows if row.source == (session, address)
+            dids = {did: row.response[3:] for row in self.model.rows if row.source == (session, address)
                     and (did := confirmed_did(row.request, row.response)) is not None}
             self._choose_library_file(address, dids, "Discovery")
         except (OSError, ValueError) as exc:
@@ -793,14 +1044,11 @@ class DiscoveryPanel(QWidget):
         except (OSError, ValueError) as exc:
             self.message.setText(str(exc))
 
-    def _choose_library_file(self, address: DiagnosticAddress, dids: set[int], source: str) -> None:
+    def _choose_library_file(self, address: DiagnosticAddress, dids: dict[int, bytes], source: str) -> None:
         if not dids:
             raise ValueError("No positive 0x22 responses matched the selected interface and CAN IDs")
-        folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
-        folder = folder / "did-libraries"
-        folder.mkdir(parents=True, exist_ok=True)
         path, _ = QFileDialog.getSaveFileName(
-            self, f"Save new DID library ({len(dids)} DIDs)", str(folder), "JSON (*.json)",
+            self, f"Save new DID library ({len(dids)} DIDs)", str(did_library_folder()), "JSON (*.json)",
             options=QFileDialog.Option.DontConfirmOverwrite)
         if not path:
             return
@@ -813,6 +1061,27 @@ class DiscoveryPanel(QWidget):
             raise ValueError("This library already exists. Choose a new filename.") from exc
         self.message.setText(f"Saved {len(dids)} DIDs to {target.name}")
 
+    def open_library_editor(self) -> None:
+        start = self._sweep_library if self._sweep_library is not None else did_library_folder()
+        path, _ = QFileDialog.getOpenFileName(self, "Open DID library", str(start), "JSON (*.json)")
+        if not path:
+            return
+        try:
+            dialog = DidLibraryDialog(Path(path), self)
+        except (OSError, ValueError) as exc:
+            self.message.setText(str(exc))
+            return
+        dialog.exec()
+
+    def open_library_folder(self) -> None:
+        try:
+            folder = did_library_folder()
+        except OSError as exc:
+            self.message.setText(f"Cannot create the DID folder: {exc}")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self.message.setText(f"No file manager available · DID libraries are in {folder}")
+
     def export(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Export observations", "discovery.csv", "CSV (*.csv)")
         if not path:
@@ -821,6 +1090,12 @@ class DiscoveryPanel(QWidget):
             self.write_csv(path)
         except OSError as exc:
             self.message.setText(str(exc))
+            return
+        text = f"Exported {len(self.model.rows)} rows to {Path(path).name}"
+        if self.model.dropped:
+            text += (f" · {self.model.dropped} older rows were no longer in the table (it keeps the last "
+                     f"{MAX_ROWS}); for complete sweep results use DID library… → Export TXT")
+        self.message.setText(text)
 
     def write_csv(self, path: str) -> None:
         with open(path, "w", newline="", encoding="utf-8") as output:
