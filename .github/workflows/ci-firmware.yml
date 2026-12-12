@@ -8,8 +8,9 @@ name: ci-firmware
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop/windows]
   pull_request:
+    branches-ignore: [develop/linux]
   workflow_dispatch:
   workflow_call:
     inputs:
