@@ -5,7 +5,7 @@ name: ci-host
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop/linux, develop/windows]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -40,17 +40,22 @@ jobs:
         run: python -m unittest discover -s tools/ci/tests -v
 
   test:
-    name: ${{ matrix.label }}
+    name: ${{ matrix.os }} ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }} py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { label: "ubuntu x64 py3.10", os: ubuntu-24.04, python: "3.10", arch: x64 }
-          - { label: "ubuntu x64 py3.13", os: ubuntu-24.04, python: "3.13", arch: x64 }
-          - { label: "windows x64 py3.13", os: windows-2025, python: "3.13", arch: x64 }
-          - { label: "windows arm64 py3.13", os: windows-11-arm, python: "3.13", arch: arm64 }
+        # PRs follow the target branch. Keep the full matrix for main and releases.
+        os: >-
+          ${{ fromJSON(
+            (github.base_ref || github.ref_name) == 'develop/linux' && '["ubuntu-24.04"]' ||
+            (github.base_ref || github.ref_name) == 'develop/windows' && '["windows-2025","windows-11-arm"]' ||
+            '["ubuntu-24.04","windows-2025","windows-11-arm"]') }}
+        python: ["3.10", "3.13"]
+        exclude:
+          - { os: windows-2025, python: "3.10" }
+          - { os: windows-11-arm, python: "3.10" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,9 +64,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-          architecture: ${{ matrix.arch }}
-      - name: Check that Python runs natively on ${{ matrix.arch }}
-        run: python tools/ci/check_python_arch.py --expect ${{ matrix.arch }}
+          architecture: ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
+      - name: Check that Python runs natively on ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
+        run: python tools/ci/check_python_arch.py --expect ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
       - name: Qt runtime libraries (Linux)
         if: runner.os == 'Linux'
         run: |
