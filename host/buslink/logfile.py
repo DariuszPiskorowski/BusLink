@@ -7,6 +7,7 @@ import time
 from typing import TextIO
 
 from .protocol import CanFrame
+from .socketcan import CANFD_BRS, CANFD_ESI, CanFdFrame
 
 _SPEC = re.compile(r"^([0-9A-Fa-f]{1,8})#(R\d?|[0-9A-Fa-f.]*)$")
 
@@ -65,6 +66,9 @@ class CandumpWriter:
     def write(self, frame: CanFrame, tx: bool = False) -> None:
         ts = self._clock.wall(frame.timestamp_us)
         body = f"R{frame.dlc if frame.dlc else ''}" if frame.remote else frame.data.hex().upper()
+        if isinstance(frame, CanFdFrame):
+            flags = (CANFD_BRS if frame.bitrate_switch else 0) | (CANFD_ESI if frame.error_state_indicator else 0)
+            body = f"#{flags:X}{body}"
         self._fh.write(f"({ts:.6f}) {self._channel} {format_id(frame)}#{body}\n")
 
 
@@ -78,7 +82,7 @@ class CsvWriter:
                           int(frame.extended), int(frame.remote), frame.dlc, frame.data.hex().upper()])
 
 
-def open_writer(path: str):
+def open_writer(path: str, channel: str = "can0"):
     fh = open(path, "w", newline="", encoding="utf-8")
-    writer = CsvWriter(fh) if path.lower().endswith(".csv") else CandumpWriter(fh)
+    writer = CsvWriter(fh) if path.lower().endswith(".csv") else CandumpWriter(fh, channel)
     return fh, writer

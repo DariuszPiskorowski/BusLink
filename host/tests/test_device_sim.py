@@ -124,3 +124,43 @@ def test_candump_line():
     buf = io.StringIO()
     CandumpWriter(buf).write(CanFrame(0x18DAF110, b"\x02\x01", True, timestamp_us=5))
     assert buf.getvalue().split(" ", 1)[1] == "can0 18DAF110#0201\n"
+
+
+def test_usb_transport_with_mock_serial(monkeypatch):
+    from unittest.mock import Mock
+
+    import serial
+
+    from buslink.sim import SimTransport
+
+    simulator = SimTransport()
+    pending = bytearray()
+
+    def read(size):
+        if not pending:
+            pending.extend(simulator.read(0.05))
+        data = bytes(pending[:size])
+        del pending[:size]
+        port.in_waiting = len(pending)
+        return data
+
+    port = Mock(in_waiting=0)
+    port.read.side_effect = read
+    port.write.side_effect = simulator.write
+    port.close.side_effect = simulator.close
+    serial_open = Mock(return_value=port)
+    monkeypatch.setattr(serial, "Serial", serial_open)
+
+    simulator.open()
+    with Device("/dev/mock-buslink-usb") as dev:
+        dev.can_open(500_000, CanMode.LOOPBACK)
+        dev.send(CanFrame(0x123, b"\xAB"))
+        done = wait_for(dev, p.CanTxDone)
+        received = wait_for(dev, p.CanRx, pred=lambda msg: type(msg) is p.CanRx)
+        assert done.frame.id == received.frame.id == 0x123
+        assert done.frame.data == received.frame.data == b"\xAB"
+        dev.can_close()
+
+    serial_open.assert_called_once_with("/dev/mock-buslink-usb", 115200,
+                                        timeout=0.05, write_timeout=1.0)
+    port.close.assert_called_once()

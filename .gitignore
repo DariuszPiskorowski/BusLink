@@ -1,5 +1,7 @@
 /.herdr-collab/
-/__pycache__/
+__pycache__/
+*.pyc
+*.egg-info/
 /build/
 /dist/
 /out/
