@@ -318,13 +318,41 @@ static unsigned long parse_rate(const char *value, unsigned long maximum)
     return errno || rate > maximum ? 0 : rate;
 }
 
+static bool parse_phase(char **args, struct can_bittiming *bt)
+{
+    bt->tq = parse_rate(args[0], 100000);
+    bt->prop_seg = parse_rate(args[1], 256);
+    bt->phase_seg1 = parse_rate(args[2], 256);
+    bt->phase_seg2 = parse_rate(args[3], 256);
+    bt->sjw = parse_rate(args[4], 256);
+    unsigned int length = bt->tq * (1 + bt->prop_seg + bt->phase_seg1 + bt->phase_seg2);
+    return length && bt->prop_seg && bt->phase_seg1 && bt->phase_seg2 && bt->sjw &&
+           bt->sjw <= bt->phase_seg1 && bt->sjw <= bt->phase_seg2 &&
+           1000000000U / length == bt->bitrate;
+}
+
+static bool phase_matches(struct can_bittiming actual, struct can_bittiming desired)
+{
+    return actual.bitrate == desired.bitrate &&
+           (!desired.tq || (actual.tq == desired.tq && actual.prop_seg == desired.prop_seg &&
+                            actual.phase_seg1 == desired.phase_seg1 &&
+                            actual.phase_seg2 == desired.phase_seg2 && actual.sjw == desired.sjw));
+}
+
+static bool matches_request(const struct can_settings *actual, const struct can_settings *desired)
+{
+    return !((actual->mode ^ desired->mode) & CAN_CTRLMODE_FD) &&
+           phase_matches(actual->nominal, desired->nominal) &&
+           (!desired->data.bitrate || phase_matches(actual->data, desired->data));
+}
+
 int main(int argc, char **argv)
 {
-    bool fd_mode = argc == 5 && strcmp(argv[2], "fd") == 0;
+    bool fd_mode = (argc == 5 || argc == 15) && strcmp(argv[2], "fd") == 0;
     bool classic_mode = argc == 4 && strcmp(argv[2], "classic") == 0;
     if ((!fd_mode && !classic_mode) ||
         (strcmp(argv[1], "can0") != 0 && strcmp(argv[1], "can1") != 0)) {
-        fputs("Usage: buslink-can-config can0|can1 classic BITRATE | fd BITRATE DATA_BITRATE\n",
+        fputs("Usage: buslink-can-config can0|can1 classic BITRATE | fd BITRATE DATA_BITRATE [TQ PROP PH1 PH2 SJW DTQ DPROP DPH1 DPH2 DSJW]\n",
               stderr);
         return EXIT_FAILURE;
     }
@@ -332,6 +360,17 @@ int main(int argc, char **argv)
     unsigned int data = fd_mode ? parse_rate(argv[4], 8000000) : 0;
     if (nominal < 10000 || (fd_mode && data < nominal)) {
         fputs("Invalid CAN bitrate\n", stderr);
+        return EXIT_FAILURE;
+    }
+
+    struct can_settings desired = {
+        .nominal = {.bitrate = nominal},
+        .data = {.bitrate = data},
+        .mode = fd_mode ? CAN_CTRLMODE_FD : 0,
+    };
+    if (argc == 15 && (!parse_phase(argv + 5, &desired.nominal) ||
+                       !parse_phase(argv + 10, &desired.data))) {
+        fputs("Invalid CAN FD timing\n", stderr);
         return EXIT_FAILURE;
     }
 
@@ -349,27 +388,18 @@ int main(int argc, char **argv)
     struct can_link saved;
     if (get_can_link(fd, argv[1], &saved) < 0)
         fail(errno == ENODEV ? "expected a Linux CAN controller" : "reading CAN interface");
-    uint32_t requested_fd = data ? CAN_CTRLMODE_FD : 0;
-    bool matches = saved.settings.nominal.bitrate == nominal &&
-                   (saved.settings.mode & CAN_CTRLMODE_FD) == requested_fd &&
-                   (!data || saved.settings.data.bitrate == data);
-
+    if (fd_mode)
+        desired.mode |= saved.settings.mode & CAN_CTRLMODE_FD_NON_ISO;
+    bool matches = matches_request(&saved.settings, &desired);
     if (!matches) {
         if (saved.up && set_up(fd, saved.index, false) < 0)
             configuration_failed(fd, argv[1], &saved, "stopping CAN interface");
-        const struct can_settings desired = {
-            .nominal = {.bitrate = nominal},
-            .data = {.bitrate = data},
-            .mode = requested_fd | (data ? saved.settings.mode & CAN_CTRLMODE_FD_NON_ISO : 0),
-        };
         if (set_timing(fd, saved.index, &desired, CAN_CTRLMODE_FD | desired.mode) < 0)
             configuration_failed(fd, argv[1], &saved, "applying CAN bitrate");
         struct can_link applied;
         if (read_same_link(fd, argv[1], saved.index, &applied) < 0)
             configuration_failed(fd, argv[1], &saved, "reading applied CAN bitrate");
-        if (applied.settings.nominal.bitrate != nominal ||
-            (applied.settings.mode & CAN_CTRLMODE_FD) != requested_fd ||
-            (data && applied.settings.data.bitrate != data)) {
+        if (!matches_request(&applied.settings, &desired)) {
             errno = ERANGE;
             configuration_failed(fd, argv[1], &saved, "verifying applied CAN bitrate");
         }

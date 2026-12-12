@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile, QStandardPaths
 
+from ..fd_profile import FDProfile
 from ..protocol import CAN_BITRATES
 from ..socketcan import FD_LENGTHS
 
@@ -84,9 +85,10 @@ class ConnectionSettings:
     port: str = ""
     fd: bool = False
     bitrate: int = 500_000
+    fd_profile: str = ""
 
     def __post_init__(self) -> None:
-        if (not isinstance(self.port, str) or type(self.fd) is not bool
+        if (not isinstance(self.fd_profile, str) or not isinstance(self.port, str) or type(self.fd) is not bool
                 or type(self.bitrate) is not int or self.bitrate not in CAN_BITRATES):
             raise ValueError("Invalid CAN connection settings")
         self.port.encode("utf-8")
@@ -98,6 +100,8 @@ class CanConfig:
             Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppConfigLocation))
             / "can.json")
         self.tx_frames: list[TxDefinition] = []
+        self.fd_profiles: dict[str, FDProfile] = {}
+        self.profile_frames: dict[str, list[TxDefinition]] = {}
         self.connection = ConnectionSettings()
         self.theme = DEFAULT_THEME
         self.discovery_masked = True
@@ -125,6 +129,30 @@ class CanConfig:
             raise ValueError("Invalid CAN configuration sections")
         frames = [TxDefinition(**row) for row in tx_frames]
         connection = ConnectionSettings(**raw.get("connection", {}))
+        profiles = {}
+        for row in raw.get("fd_profiles", []):
+            profile = FDProfile.from_json(**row)
+            if profile.name in profiles:
+                raise ValueError("Duplicate FD profile")
+            profiles[profile.name] = profile
+        saved_frames = raw.get("profile_frames", {})
+        if not isinstance(saved_frames, dict) or saved_frames.keys() - profiles.keys():
+            raise ValueError("Invalid transmit profile list")
+        profile_frames = {}
+        for profile_name in profiles:
+            # Seed pre-profile configurations once. A saved empty table stays empty.
+            if profile_name not in saved_frames:
+                profile_frames[profile_name] = frames.copy()
+                continue
+            rows = saved_frames[profile_name]
+            if not isinstance(rows, list):
+                raise ValueError("Invalid profile frames")
+            profile_frames[profile_name] = [TxDefinition(**row) for row in rows]
+        if connection.fd_profile and connection.fd_profile not in profiles:
+            # Older versions could select a built-in profile absent from the saved list.
+            if connection.fd_profile != "VAG TSG3 · 85E 959 593 E":
+                raise ValueError("Unknown FD profile")
+            connection = ConnectionSettings(connection.port, connection.fd, connection.bitrate)
         descriptions = {}
         for entry in entries:
             fields = dict(entry)
@@ -141,6 +169,8 @@ class CanConfig:
         masked = raw.get("discovery_masked", True)
         self.discovery_masked = masked if isinstance(masked, bool) else True
         self.tx_frames = frames
+        self.fd_profiles = profiles
+        self.profile_frames = profile_frames
         self.connection = connection
         self.descriptions.update(descriptions)
         # ID-only entries lack the information needed to identify a message.
@@ -153,6 +183,11 @@ class CanConfig:
         raw = {
             "version": SCHEMA_VERSION,
             "connection": asdict(self.connection),
+            "fd_profiles": [asdict(p) for p in self.fd_profiles.values()],
+            "profile_frames": {
+                name: [asdict(row) for row in self.profile_frames.get(name, tx_frames)]
+                for name in self.fd_profiles
+            },
             "theme": self.theme,
             "discovery_masked": self.discovery_masked,
             "tx_frames": [asdict(row) for row in tx_frames],

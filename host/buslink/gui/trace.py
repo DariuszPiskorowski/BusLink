@@ -306,7 +306,9 @@ class TraceModel(QAbstractTableModel):
                 if self.fixed and row.changed_bytes and time.monotonic() >= row.highlight_until:
                     return ()
                 return row.changed_bytes
-        elif role == Qt.ItemDataRole.TextAlignmentRole and col in (0, 3, COUNT_COLUMN, CYCLE_COLUMN):
+        elif role == Qt.ItemDataRole.TextAlignmentRole and col == 3:
+            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        elif role == Qt.ItemDataRole.TextAlignmentRole and col in (0, COUNT_COLUMN, CYCLE_COLUMN):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
 

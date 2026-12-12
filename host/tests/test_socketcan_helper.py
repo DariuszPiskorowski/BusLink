@@ -23,12 +23,14 @@ def helper(tmp_path_factory):
     return target
 
 
-@pytest.mark.parametrize("case", ["classic", "fd", "down", "match", "match-down"])
+@pytest.mark.parametrize("case", ["classic", "fd", "tsg3", "down", "match", "match-down"])
 def test_configure_can(helper, case):
     subprocess.run([helper, case], check=True)
 
 
 @pytest.mark.parametrize(("args", "message"), [
+    (["can1", "fd", "500000", "500000", "125", "6", "6", "3", "3",
+      "50", "13", "14", "12", "13"], "Invalid CAN FD timing"),
     (["rollback-up"], "Rollback succeeded: previous CAN configuration and UP state restored"),
     (["rollback-down"], "Rollback succeeded: previous CAN configuration and DOWN state restored"),
     (["rollback-fail"], "Rollback failed (restoring CAN timing and mode)"),

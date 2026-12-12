@@ -65,6 +65,14 @@ static void apply_request(void)
             current.settings = original.settings;
         return;
     }
+    if (strcmp(scenario, "tsg3") == 0) {
+        assert(has_data && mode.flags == CAN_CTRLMODE_FD);
+        assert(!nominal.bitrate && nominal.tq == 125 && nominal.sjw == 3);
+        assert(!data.bitrate && data.tq == 50 && data.sjw == 12);
+        nominal.bitrate = data.bitrate = 500000;
+        current.settings = (struct can_settings){.nominal = nominal, .data = data, .mode = mode.flags};
+        return;
+    }
     assert(nominal.bitrate == 250000);
     assert(mode.mask == CAN_CTRLMODE_FD);
     assert(mode.flags == (fd_mode ? CAN_CTRLMODE_FD : 0));
@@ -156,6 +164,8 @@ static void verify_result(void)
 {
     if (virtual_link) {
         assert(writes == 0);
+    } else if (strcmp(scenario, "tsg3") == 0) {
+        assert(current.up && writes == 3 && current.settings.data.sjw == 12);
     } else if (failed) {
         if (strcmp(scenario, "rollback-fail") == 0) {
             assert(!current.up && !same_settings(&original.settings, &current.settings));
@@ -195,8 +205,17 @@ int main(int argc, char **argv)
         original.settings.tdc_present = 2;
         original.settings.tdc[1] = 9;
     }
+    if (strcmp(scenario, "tsg3") == 0) {
+        original.settings.mode = CAN_CTRLMODE_FD;
+        original.settings.data.bitrate = 500000;
+    }
     current = original;
     assert(atexit(verify_result) == 0);
+    if (strcmp(scenario, "tsg3") == 0) {
+        char *timing[] = {argv[0], "can1", "fd", "500000", "500000", "125", "6", "6", "3",
+                          "3", "50", "13", "14", "12", "12", NULL};
+        return helper_main(15, timing);
+    }
     char *args[] = {argv[0], "can1", fd_mode ? "fd" : "classic", "250000", "2000000", NULL};
     return helper_main(fd_mode ? 5 : 4, args);
 }

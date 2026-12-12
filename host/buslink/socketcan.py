@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import protocol as p
+from .fd_profile import FDProfile
 from .device import DeviceError, Listener
 
 URL_PREFIX = "socketcan://"
@@ -93,7 +94,8 @@ def read_link(channel: str) -> dict:
         raise DeviceError(f"Cannot inspect {channel} with iproute2: {detail.strip()}") from exc
 
 
-def configure_link(channel: str, bitrate: int, data_bitrate: int | None) -> None:
+def configure_link(channel: str, bitrate: int, data_bitrate: int | None,
+                   profile: FDProfile | None = None) -> None:
     if channel not in CONFIG_CHANNELS:
         raise DeviceError("Automatic SocketCAN configuration supports only can0 and can1")
     if not 10_000 <= bitrate <= 1_000_000:
@@ -103,12 +105,16 @@ def configure_link(channel: str, bitrate: int, data_bitrate: int | None) -> None
         if not bitrate <= data_bitrate <= 8_000_000:
             raise DeviceError(f"Invalid CAN FD data bitrate: {data_bitrate} bit/s")
         args.append(str(data_bitrate))
+        if profile and profile.nominal:
+            args.extend(map(str, profile.nominal.values() + profile.data.values()))
     try:
         subprocess.run(args, capture_output=True, text=True, timeout=12, check=True)
     except FileNotFoundError as exc:
         raise DeviceError(f"Install the SocketCAN configuration helper at {CONFIG_HELPER}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", None) or str(exc)
+        if profile and profile.nominal and "Usage:" in detail:
+            raise DeviceError("Manual CAN FD timing requires the updated buslink-can-config helper") from exc
         raise DeviceError(f"Cannot configure {channel}: {detail.strip()}") from exc
 
 
@@ -116,12 +122,13 @@ class SocketCanDevice:
     """Expose native CAN RX and confirmed TX to the GUI using its existing events."""
 
     def __init__(self, channel: str, *, fd: bool = False,
-                 data_bitrate: int = DEFAULT_DATA_BITRATE) -> None:
+                 data_bitrate: int = DEFAULT_DATA_BITRATE, profile: FDProfile | None = None) -> None:
         if not channel or channel.startswith("-"):
             raise ValueError("Invalid SocketCAN channel")
         self.channel = channel
         self.fd = fd
-        self.data_bitrate = data_bitrate
+        self.profile = profile if fd else None
+        self.data_bitrate = self.profile.data_bitrate if self.profile else data_bitrate
         self.lost_events = self.dropped_events = 0
         self._listeners: list[Listener] = []
         self._socket: socket.socket | None = None
@@ -160,12 +167,19 @@ class SocketCanDevice:
         if self.fd and config.get("data_bittiming", {}).get("bitrate") != self.data_bitrate:
             raise DeviceError(f"{self.channel} requires data bitrate {self.data_bitrate} bit/s in Linux")
 
+        if self.profile and self.profile.nominal:
+            if (not self.profile.nominal.matches(config["bittiming"])
+                    or not self.profile.data.matches(config["data_bittiming"])):
+                raise DeviceError(f"{self.channel}: bit timing differs from {self.profile.name}")
+
     def can_open(self, bitrate: int = 500_000, *,
                  cancelled: Callable[[], bool] | None = None) -> None:
         if self._socket is not None:
             raise DeviceError("SocketCAN session already open")
         if not hasattr(socket, "AF_CAN"):
             raise DeviceError("SocketCAN requires Linux")
+        if self.profile:
+            bitrate = self.profile.bitrate
         link = read_link(self.channel)
         if cancelled is not None and cancelled():
             return
@@ -174,7 +188,10 @@ class SocketCanDevice:
         except DeviceError:
             if link.get("linkinfo", {}).get("info_kind") != "can":
                 raise
-            configure_link(self.channel, bitrate, self.data_bitrate if self.fd else None)
+            if self.profile and self.profile.nominal:
+                configure_link(self.channel, bitrate, self.data_bitrate, self.profile)
+            else:
+                configure_link(self.channel, bitrate, self.data_bitrate if self.fd else None)
             if cancelled is not None and cancelled():
                 return
             self._verify_link(bitrate, read_link(self.channel))

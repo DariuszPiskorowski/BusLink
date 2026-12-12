@@ -171,10 +171,32 @@ The GUI uses Linux SocketCAN through Python's native CAN raw sockets and
 requires `ip` from iproute2 to inspect the interface. In the existing **Port**
 list, select the detected `can0` or `can1` entry. You can also enter
 `socketcan://can0` directly or launch `buslink-gui --port socketcan://can0`.
-Use **Interface** to select CAN or CAN FD, set **Bit rate** to the configured
-nominal rate and click **Connect**. **Interface connected** turns green after
+Use **Interface** to select CAN or CAN FD. Choose a nominal **Bit rate** or
+a named FD profile and click **Connect**. **Interface connected** turns green after
 the link checks and socket bind succeed. The application periodically rechecks
 the link and disconnects on link loss or bus-off.
+
+### CAN FD profiles
+
+Select a SocketCAN port and **CAN FD**. The default uses the toolbar nominal
+rate and 2 Mbit/s for data.
+
+Open **Profiles…** to create a named copy, edit a user profile or delete it.
+Each named profile has its own **Transmit** table. Changing the name copies
+the current frames along with the timing. Edit IDs in the copy once and switch
+profiles to restore each set. Existing profiles start with independent copies
+of the previous shared table. Classic CAN and the default FD option keep the
+shared table. Cyclic transmission stays off when frames are restored.
+
+Clear **Manual timing** to have Linux calculate
+the segments for your rates. The selection and user profiles are stored in
+`can.json` across sessions. Selecting a profile leaves the link untouched until
+**Connect**. BRS remains a per-frame flag.
+
+A running link with matching rates and manual timing can be used directly.
+To apply manual timing to a different configuration, rebuild and reinstall
+the configuration helper below. Older helpers only accept rates. BusLink
+checks both phases after setup and rejects mismatched timing.
 
 ### HAT profiles (Device Tree)
 
