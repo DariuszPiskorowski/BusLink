@@ -11,7 +11,9 @@ Checks:
   * the Qt platform plugin for Windows is bundled
   * --smoke: run the packaged application offscreen and require successful simulator
     connection, frame reception and clean shutdown
-  * SHA-256 and size of the artifact, plus a per-file manifest for onedir bundles
+  * SHA-256 and size of the artifact, plus a per-file manifest for onedir bundles and
+    actual SHA-256 hashes of the PE binaries inside the onefile archive
+  * optional --expect-library-sha256 PATH=SHA256 verifies replacement/recombination bytes
 """
 from __future__ import annotations
 
@@ -73,6 +75,40 @@ def check_binaries(items, expected: str) -> dict:
     return counts
 
 
+def binary_manifest(items, expected: str) -> tuple[dict, list[dict]]:
+    """Validate PE machines and record the actual bytes of each checked binary."""
+    manifest = []
+
+    def recording_items():
+        for name, data in items:
+            manifest.append({"path": name.replace("\\", "/"), "size": len(data),
+                             "sha256": hashlib.sha256(data).hexdigest()})
+            yield name, data
+
+    counts = check_binaries(recording_items(), expected)
+    return counts, sorted(manifest, key=lambda item: item["path"])
+
+
+def check_library_hashes(files: list[dict], expected_hashes: list[str]) -> list[dict]:
+    """Require exact archive-relative library paths and their expected SHA-256 digests."""
+    checked = []
+    for spec in expected_hashes:
+        path, sep, expected = spec.rpartition("=")
+        path = path.replace("\\", "/")
+        expected = expected.lower()
+        if (not sep or not path.lower().endswith((".dll", ".pyd"))
+                or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected)):
+            raise VerifyError(f"invalid library hash expectation: {spec!r}; use PATH=SHA256")
+        matches = [f for f in files if f["path"].replace("\\", "/").casefold() == path.casefold()]
+        if len(matches) != 1:
+            raise VerifyError(f"{path}: expected exactly one matching library, found {len(matches)}")
+        record = matches[0]
+        if record["sha256"].lower() != expected:
+            raise VerifyError(f"{path}: SHA-256 mismatch (expected {expected}, found {record['sha256']})")
+        checked.append({"path": record["path"], "sha256": expected})
+    return checked
+
+
 def onedir_items(root: pathlib.Path):
     for path in sorted(root.rglob("*")):
         if path.is_file():
@@ -132,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--smoke-timeout", type=float, default=90.0)
     ap.add_argument("--json", type=pathlib.Path)
+    ap.add_argument("--expect-library-sha256", action="append", default=[], metavar="PATH=SHA256",
+                    help="require an exact bundle-relative DLL/PYD SHA-256 (repeatable)")
     args = ap.parse_args(argv)
 
     meta: dict = {"form": "onedir" if args.onedir else "onefile", "expected_machine": args.machine,
@@ -146,9 +184,12 @@ def main(argv: list[str] | None = None) -> int:
             names = [f["path"].lower() for f in meta["files"]]
         else:
             exe = args.onefile
-            meta["pe_machines"] = check_binaries(onefile_items(args.onefile), args.machine)
+            meta["pe_machines"], meta["onefile_binaries"] = binary_manifest(onefile_items(args.onefile), args.machine)
             meta["archive_entries"] = onefile_names(args.onefile)
             names = [n.replace("\\", "/").lower() for n in meta["archive_entries"]]
+        if args.expect_library_sha256:
+            entries = meta["files"] if args.onedir else meta["onefile_binaries"]
+            meta["verified_library_hashes"] = check_library_hashes(entries, args.expect_library_sha256)
         if not any(n.endswith("platforms/qwindows.dll") for n in names):
             raise VerifyError("Qt platform plugin platforms/qwindows.dll is not bundled")
         for doc in ("license", "third_party_notices.md"):
@@ -162,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     text = json.dumps(meta, indent=2)
-    print(json.dumps({k: v for k, v in meta.items() if k not in ("files", "archive_entries")}, indent=2))
+    print(json.dumps({k: v for k, v in meta.items() if k not in ("files", "archive_entries", "onefile_binaries")}, indent=2))
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(text + "\n", encoding="utf-8")
