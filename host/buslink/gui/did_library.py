@@ -248,6 +248,18 @@ def write_library_text(data: dict, output: TextIO) -> None:
             output.write(f"  {offset:04X}  {chunk.hex(' ').upper():<{width * 3 - 1}}  |{text}|\n")
 
 
+def check_library_location(path: Path) -> None:
+    """Raise OSError unless a library can be published at path (as _publish writes it)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent):
+        pass
+    if path.exists():
+        if not path.is_file():
+            raise OSError(f"{path.name} is not a regular file")
+        if not os.access(path, os.W_OK):
+            raise PermissionError(f"{path.name} is read-only")
+
+
 def _publish(path: Path, data: dict, *, replace: bool) -> None:
     """Write a complete file next to path, then link it in (exclusive) or replace atomically."""
     staged = None

@@ -20,8 +20,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBox
 
 from ..protocol import CanFrame
 from ..socketcan import CanFdFrame
-from .did_library import (DiagnosticAddress, add_to_library, confirmed_did, library_dids, read_candump,
-                          save_library)
+from .did_library import (DiagnosticAddress, add_to_library, check_library_location, confirmed_did,
+                          library_dids, read_candump, save_library)
 from .did_library_view import DidLibraryDialog
 from .isotp_socket import FLOW_CONTROL, IsoTpReceiver, IsoTpSocket, MAX_PDU, adapter_frame, single_frame
 from .theme import mono_font
@@ -48,10 +48,17 @@ SWEEP_SCOPES = ("Range, skip DIDs already in library", "Range, re-read known DID
 SWEEP_FATAL_NRC = {0x11: "service 22 not supported", 0x7F: "service 22 not supported in active session"}
 
 
+def did_library_location() -> Path | None:
+    """Default folder for DID libraries without touching the disk (None: no data location)."""
+    base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    return Path(base) / "did-libraries" if base else None
+
+
 def did_library_folder() -> Path:
-    """Default folder for DID libraries (created on first use)."""
-    folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
-    folder = folder / "did-libraries"
+    """Default folder for DID libraries, created only when a library is opened or saved."""
+    folder = did_library_location()
+    if folder is None:
+        raise OSError("no application data folder is available")
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -254,10 +261,13 @@ class DiscoveryPanel(QWidget):
     def __init__(self, parent=None, *,
                  submit: Callable[[CanFrame, Event], bool] | None = None,
                  can_read: Callable[[CanFrame], bool] | None = None,
+                 pump: Callable[[], None] | None = None,
                  masked: bool = True) -> None:
         super().__init__(parent)
         self.running = False
         self._submit = submit
+        # Delivers queued frames to observe(); without it the sweep timer only checks deadlines.
+        self._pump = pump
         self._can_read = can_read
         self._channel: str | None = None
         self._capture_channel = ""
@@ -274,7 +284,7 @@ class DiscoveryPanel(QWidget):
         self._sweep_library: Path | None = None
         self._sweep_timer = QTimer(self)
         self._sweep_timer.setInterval(SWEEP_POLL_MS)
-        self._sweep_timer.timeout.connect(lambda: self.observe([]))
+        self._sweep_timer.timeout.connect(self._sweep_tick)
         self._passive_address = ("7E0", "7E8", False)
         self._manual_address = ("", "", False)
         self._manual_mode = False
@@ -335,7 +345,10 @@ class DiscoveryPanel(QWidget):
         self.edit_library.setToolTip("View stored values, edit descriptions and export the complete library as text")
         self.edit_library.clicked.connect(self.open_library_editor)
         self.open_libraries = QPushButton("Open DID folder")
-        self.open_libraries.setToolTip(str(did_library_folder()))
+        # Startup must not create or require the data folder: it can be missing or read-only.
+        location = did_library_location()
+        self.open_libraries.setToolTip(str(location) if location is not None
+                                       else "No application data folder available")
         self.open_libraries.clicked.connect(self.open_library_folder)
         self.summary = QLabel()
         self.message = QLabel("Receive-only observation of existing traffic")
@@ -607,19 +620,25 @@ class DiscoveryPanel(QWidget):
             self.message.setText(reason)
             self._controls()
 
-    def observe(self, frames: list[tuple[CanFrame, bool]]) -> None:
+    def observe(self, frames: list[tuple[CanFrame, bool]], now: float | None = None) -> None:
+        """Process frames delivered up to ``now``; deadlines are checked against that same instant.
+
+        The window samples ``now`` before draining the inbox. Process that batch before checking
+        for a timeout, without charging trace rendering time to the response deadline.
+        """
+        if now is None:
+            now = time.monotonic()
         if self._socket is not None or self._manual is not None or self._sweep is not None:
             if self._socket is not None:
-                self._poll_socket(frames)
+                self._poll_socket(frames, now)
             elif self._manual is not None:
-                self._observe_manual(frames)
+                self._observe_manual(frames, now)
             if self._sweep is not None:
-                self._advance_sweep(time.monotonic())
+                self._advance_sweep(now)
             return
         if not self.running or self.paused:
             return
         results = deque(maxlen=MAX_ROWS)
-        now = time.monotonic()
         if self.pending and now >= self.deadline:
             self.timeouts += 1
             self._reset_transaction()
@@ -684,11 +703,10 @@ class DiscoveryPanel(QWidget):
         self.model.append(list(results))
         self._summary()
 
-    def _poll_socket(self, frames: list[tuple[CanFrame, bool]]) -> None:
+    def _poll_socket(self, frames: list[tuple[CanFrame, bool]], now: float) -> None:
         channel_socket = self._socket
         if channel_socket is None:
             return
-        now = time.monotonic()
         read = self._manual
         if read is None:
             if (self.tester.isChecked() and self._sweep is None and now >= self._tester_due
@@ -764,11 +782,10 @@ class DiscoveryPanel(QWidget):
             self.model.append([read.result(b"", "Timeout", read.last_rx, detail)])
         self._finish_manual(f"{self._send_message} · timeout: {detail}", keep=sweep is not None)
 
-    def _observe_manual(self, frames: list[tuple[CanFrame, bool]]) -> None:
+    def _observe_manual(self, frames: list[tuple[CanFrame, bool]], now: float) -> None:
         read = self._manual
         if read is None:
             return
-        now = time.monotonic()
         for frame, tx in frames:
             if (tx or frame.remote or frame.id != read.rx_id or frame.extended != read.extended
                     or type(frame) is not read.frame_type or not frame.data):
@@ -888,13 +905,35 @@ class DiscoveryPanel(QWidget):
 
     def _ask_sweep_library(self) -> Path | None:
         """Pick an existing library to extend or type a new name to create one."""
-        if self._sweep_library is not None:
-            start = self._sweep_library
-        else:
-            start = did_library_folder()
-        path, _ = QFileDialog.getSaveFileName(
-            self, "DID library: pick an existing file to add to, or enter a new name", str(start),
-            "JSON (*.json)", options=QFileDialog.Option.DontConfirmOverwrite)
+        start = self._library_start(self._sweep_library)
+        while True:
+            target = self._ask_library_path(
+                "DID library: pick an existing file to add to, or enter a new name", start)
+            if target is None:
+                return None
+            try:
+                # Every positive answer is written at once: refuse a location that cannot take it.
+                check_library_location(target)
+            except OSError as exc:
+                self.message.setText(f"Cannot write {target}: {exc} · choose another location")
+                start = target
+                continue
+            return target
+
+    def _library_start(self, last: Path | None = None) -> Path:
+        """Where a library dialog opens: the last library, the DID folder or, if that folder
+        cannot be created, the home folder so that the user can choose another location."""
+        if last is not None:
+            return last
+        try:
+            return did_library_folder()
+        except OSError as exc:
+            self.message.setText(f"Cannot create the DID folder: {exc} · choose another location")
+            return Path.home()
+
+    def _ask_library_path(self, title: str, start: Path) -> Path | None:
+        path, _ = QFileDialog.getSaveFileName(self, title, str(start), "JSON (*.json)",
+                                              options=QFileDialog.Option.DontConfirmOverwrite)
         if not path:
             return None
         target = Path(path)
@@ -959,6 +998,14 @@ class DiscoveryPanel(QWidget):
         if self._manual is not None:
             self.message.setText(f"Sweeping DID {sweep.current:04X} ({sweep.index}/{len(sweep.targets)}) · "
                                  f"answered {sweep.confirmed} · new in {sweep.library.name}: {sweep.added}")
+
+    def _sweep_tick(self) -> None:
+        # Deadlines are checked only after the frames that already arrived have been handled:
+        # an NRC 78 or a positive answer waiting in the window inbox must never become a timeout.
+        if self._pump is not None:
+            self._pump()
+        else:
+            self.observe([])
 
     def _end_sweep(self, reason: str) -> None:
         sweep, self._sweep = self._sweep, None
@@ -1049,22 +1096,27 @@ class DiscoveryPanel(QWidget):
     def _choose_library_file(self, address: DiagnosticAddress, dids: dict[int, bytes], source: str) -> None:
         if not dids:
             raise ValueError("No positive 0x22 responses matched the selected interface and CAN IDs")
-        path, _ = QFileDialog.getSaveFileName(
-            self, f"Save new DID library ({len(dids)} DIDs)", str(did_library_folder()), "JSON (*.json)",
-            options=QFileDialog.Option.DontConfirmOverwrite)
-        if not path:
+        start = self._library_start()
+        while True:
+            target = self._ask_library_path(f"Save new DID library ({len(dids)} DIDs)", start)
+            if target is None:
+                return
+            try:
+                save_library(target, address, dids, source)
+            except FileExistsError:
+                self.message.setText(f"{target.name} already exists · choose a new filename")
+                start = target
+                continue
+            except OSError as exc:
+                # Nothing was saved: keep the DIDs and let the user pick a writable location.
+                self.message.setText(f"Cannot save {target}: {exc} · choose another location")
+                start = target
+                continue
+            self.message.setText(f"Saved {len(dids)} DIDs to {target.name}")
             return
-        target = Path(path)
-        if target.suffix.lower() != ".json":
-            target = target.with_name(target.name + ".json")
-        try:
-            save_library(target, address, dids, source)
-        except FileExistsError as exc:
-            raise ValueError("This library already exists. Choose a new filename.") from exc
-        self.message.setText(f"Saved {len(dids)} DIDs to {target.name}")
 
     def open_library_editor(self) -> None:
-        start = self._sweep_library if self._sweep_library is not None else did_library_folder()
+        start = self._library_start(self._sweep_library)
         path, _ = QFileDialog.getOpenFileName(self, "Open DID library", str(start), "JSON (*.json)")
         if not path:
             return

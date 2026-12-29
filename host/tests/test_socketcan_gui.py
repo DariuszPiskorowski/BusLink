@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import time
@@ -12,6 +13,7 @@ from test_socketcan import link
 
 try:
     from PySide6.QtCore import QTimer, Qt
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QMessageBox
 except ImportError:
     QApplication = None
@@ -162,6 +164,66 @@ class SocketCanGuiTests(unittest.TestCase):
                 sock.close.assert_not_called()
         finally:
             win.close()
+
+    def test_cyclic_tx_stops_on_link_loss_and_disconnect_and_never_resumes(self):
+        from buslink.gui.app import MainWindow
+        from buslink.gui.transmit import COL_ACTIVE
+        from buslink.socketcan import URL_PREFIX
+
+        with patch("buslink.gui.app.available_channels", return_value=["can0"]):
+            win = MainWindow(self.config_path)
+        win.port.setCurrentIndex(win.port.findData(URL_PREFIX + "can0"))
+        win.transmit.add_row("456", "01", 5, description="SocketCAN cyclic")
+        lost = Event()
+        sock = Mock()
+        sock.send.side_effect = len
+
+        def recvmsg(size):
+            if lost.wait(0.02):
+                raise OSError("link removed")
+            raise socket.timeout
+
+        sock.recvmsg.side_effect = recvmsg
+        active = win.transmit.table.item(0, COL_ACTIVE)
+
+        def connect():
+            win.connect_btn.click()
+            self.wait_until(lambda: win.device is not None and win.device.connected)
+
+        def assert_silent():
+            before = sock.send.call_count
+            QTest.qWait(60)
+            self.assertEqual(sock.send.call_count, before)
+            self.assertEqual(active.checkState(), Qt.CheckState.Unchecked)
+            self.assertTrue(win.transmit.definitions()[0].cyclic)
+
+        def arm():
+            before = sock.send.call_count
+            active.setCheckState(Qt.CheckState.Checked)
+            self.wait_until(lambda: sock.send.call_count > before + 2)
+
+        try:
+            with patch("buslink.socketcan.read_link", return_value=link()), \
+                    patch("buslink.socketcan.configure_link"), \
+                    patch("buslink.socketcan.socket.socket", return_value=sock):
+                connect()
+                arm()
+                win.connect_btn.click()  # disconnect
+                self.assertIsNone(win.device)
+                assert_silent()
+                connect()
+                assert_silent()
+                arm()
+                lost.set()
+                self.wait_until(lambda: win.device is None)
+                assert_silent()
+                lost.clear()
+                connect()
+                assert_silent()
+        finally:
+            win.close()
+        saved = json.loads(self.config_path.read_text())
+        self.assertEqual([(row["can_id"], row["cyclic"]) for row in saved["tx_frames"]], [(0x456, True)])
 
     def test_gui_remains_responsive_and_allows_disconnect(self):
         self._cancel_during_configuration(close_window=False)

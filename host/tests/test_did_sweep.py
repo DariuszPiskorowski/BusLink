@@ -224,6 +224,134 @@ def test_sweep_over_usb_adapter_frames(app, tmp_path):
     assert library_dids(library, DiagnosticAddress("sim", 0x744, 0x7AE, False)) == {0x0011}
 
 
+def _adapter_sweep(tmp_path, first, last, sent, pump=None):
+    panel = DiscoveryPanel(submit=lambda frame, cancelled: sent.append(frame) or True, pump=pump)
+    panel.start_capture_session("sim")
+    panel.set_read_connection(CanFrame)
+    panel.mode.setCurrentIndex(SWEEP_MODE)
+    panel.request_id.setText("744")
+    panel.response_id.setText("7AE")
+    panel.sweep_from.setText(first)
+    panel.sweep_to.setText(last)
+    panel.timeout.setValue(100)
+    panel.extended_timeout.setValue(1000)
+    library = tmp_path / "pending.json"
+    panel._ask_sweep_library = lambda: library
+    return panel, library
+
+
+def test_adapter_sweep_keeps_ordered_nrc78_and_positive_frames_within_p2_star(app, tmp_path):
+    sent = []
+    panel, library = _adapter_sweep(tmp_path, "0101", "0102", sent)
+    pending = CanFrame(0x7AE, bytes.fromhex("03 7F 22 78 AA AA AA AA"))
+    with patch("buslink.gui.discovery.time.monotonic", return_value=10.0):
+        panel.sweep_button.click()
+    assert sent[-1].data == bytes.fromhex("03 22 01 01 AA AA AA AA")
+    # NRC 78 and the positive answer in one batch, in bus order.
+    panel.observe([(pending, False), (CanFrame(0x7AE, bytes.fromhex("04 62 01 01 5A AA AA AA")), False)],
+                  now=10.01)
+    assert sent[-1].data == bytes.fromhex("03 22 01 02 AA AA AA AA")
+    request_time = panel._manual.deadline - 0.1
+    # NRC 78 alone, then nothing past P2 but within P2*, then the answer.
+    panel.observe([(pending, False)], now=request_time + 0.05)
+    panel.observe([], now=request_time + 0.6)
+    assert panel._manual is not None and panel.timeouts == 0
+    panel.observe([(CanFrame(0x7AE, bytes.fromhex("04 62 01 02 5B AA AA AA")), False)],
+                  now=request_time + 0.9)
+    assert panel._sweep is None and panel.message.text().startswith("Sweep finished")
+    assert library_dids(library, DiagnosticAddress("sim", 0x744, 0x7AE, False)) == {0x0101, 0x0102}
+    assert panel.timeouts == 0
+
+
+def test_deadline_is_checked_at_the_instant_the_inbox_was_read(app, tmp_path):
+    sent = []
+    panel, library = _adapter_sweep(tmp_path, "0101", "0101", sent)
+    with patch("buslink.gui.discovery.time.monotonic", return_value=10.0):
+        panel.sweep_button.click()
+    deadline = panel._manual.deadline
+    # The pump emptied the inbox just before P2 ended and finished after it; the answer that
+    # arrived meanwhile is still queued, so this pass must not declare a timeout.
+    with patch("buslink.gui.discovery.time.monotonic", return_value=deadline + 1):
+        panel.observe([], now=deadline - 0.01)
+    assert panel._manual is not None and panel.timeouts == 0
+    panel.observe([(CanFrame(0x7AE, bytes.fromhex("04 62 01 01 5A AA AA AA")), False)], now=deadline + 0.02)
+    assert panel.timeouts == 0
+    assert library_dids(library, DiagnosticAddress("sim", 0x744, 0x7AE, False)) == {0x0101}
+
+
+def test_sweep_timer_drains_queued_frames_before_it_checks_deadlines(app, tmp_path):
+    sent, inbox = [], deque()
+    panel = None
+
+    def pump():
+        frames = []
+        while inbox:
+            frames.append((inbox.popleft(), False))
+        panel.observe(frames)
+
+    panel, library = _adapter_sweep(tmp_path, "0101", "0101", sent, pump=pump)
+    with patch("buslink.gui.discovery.time.monotonic", return_value=10.0):
+        panel.sweep_button.click()
+    deadline = panel._manual.deadline
+    # NRC 78 and the answer reached the inbox in time, but no window pump ran before P2 ended.
+    inbox.extend([CanFrame(0x7AE, bytes.fromhex("03 7F 22 78 AA AA AA AA")),
+                  CanFrame(0x7AE, bytes.fromhex("04 62 01 01 5A AA AA AA"))])
+    with patch("buslink.gui.discovery.time.monotonic", return_value=deadline + 0.05):
+        panel._sweep_timer.timeout.emit()
+    assert panel._sweep is None and panel.timeouts == 0
+    assert library_dids(library, DiagnosticAddress("sim", 0x744, 0x7AE, False)) == {0x0101}
+
+
+def test_panel_starts_without_creating_or_writing_the_did_folder(app, tmp_path):
+    missing = tmp_path / "read-only" / "did-libraries"
+    with patch("buslink.gui.discovery.did_library_location", return_value=missing):
+        panel = DiscoveryPanel()
+    assert panel.open_libraries.toolTip() == str(missing)
+    assert not missing.exists() and not missing.parent.exists()
+    with patch("buslink.gui.discovery.did_library_location", return_value=None):
+        panel = DiscoveryPanel()
+        assert "No application data folder" in panel.open_libraries.toolTip()
+        panel.open_libraries.click()
+    assert "Cannot create the DID folder" in panel.message.text()
+
+
+def test_unavailable_did_folder_lets_the_user_choose_another_location(app, tmp_path):
+    from buslink.gui import discovery
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a folder")  # mkdir and writes below it fail on every platform
+    chosen = tmp_path / "elsewhere" / "ecu"
+    starts = []
+
+    def dialog(parent, title, start, *args, **kwargs):
+        starts.append(start)
+        return (str(blocked / "ecu.json") if len(starts) == 1 else str(chosen)), ""
+
+    panel = sweep_panel("0000", "0000", None)
+    del panel._ask_sweep_library
+    with patch.object(discovery, "did_library_location", return_value=blocked / "did-libraries"), \
+            patch.object(discovery.QFileDialog, "getSaveFileName", side_effect=dialog):
+        run(panel, Ecu({0x0000: ["62 00 00 01"]}))
+    assert starts[0] == str(Path.home())  # the default folder could not be created
+    assert starts[1] == str(blocked / "ecu.json")  # asked again after the unwritable choice
+    assert library_dids(chosen.with_name("ecu.json"), ADDRESS) == {0}
+    assert "ecu.json" in panel.message.text()
+
+    # Saving observed DIDs: a failed write keeps the DIDs and asks for another location.
+    panel = DiscoveryPanel()
+    starts.clear()
+    target = tmp_path / "saved.json"
+    occupied = tmp_path / "existing.json"
+    occupied.write_bytes(b"existing library")
+    answers = iter([str(blocked / "x.json"), str(occupied), str(target)])
+    with patch.object(discovery, "did_library_location", return_value=None), \
+            patch.object(discovery.QFileDialog, "getSaveFileName",
+                         side_effect=lambda *a, **k: (next(answers), "")):
+        panel._choose_library_file(ADDRESS, {0x0001: b"\x01"}, "Discovery")
+    assert library_dids(target, ADDRESS) == {1}
+    assert occupied.read_bytes() == b"existing library"
+    assert panel.message.text() == "Saved 1 DIDs to saved.json"
+
+
 def test_sweep_button_explains_missing_connection_and_stops_monitoring(app, tmp_path):
     panel = DiscoveryPanel()
     panel.mode.setCurrentIndex(SWEEP_MODE)

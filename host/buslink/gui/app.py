@@ -269,6 +269,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self.lin, "LIN")
         self.discovery = DiscoveryPanel(submit=self._submit_discovery_frame,
                                         can_read=self._can_send_discovery,
+                                        pump=self._drain,
                                         masked=self._can_config.discovery_masked)
         self.discovery.mask_changed.connect(self._remember_discovery_mask)
         tabs.addTab(self.discovery, "Discovery")
@@ -760,7 +761,7 @@ class MainWindow(QMainWindow):
         self._schedule_config_save()
 
     def _can_send_discovery(self, frame: p.CanFrame) -> bool:
-        if isinstance(self.device, SocketCanDevice) and not self.device.connected:
+        if self.device is not None and not self.device.connected:
             return False
         if self._can_status is not None and self._can_status.state == p.CanState.BUS_OFF:
             return False
@@ -804,8 +805,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ event pump
 
     def _drain(self) -> None:
-        if isinstance(self.device, SocketCanDevice) and not self.device.connected:
-            problem = self.device.problem
+        if self.device is not None and not self.device.connected:
+            # Link lost (SocketCAN interface down, USB adapter unplugged): end the session, so
+            # cyclic TX and diagnostic reads stop and nothing resumes on its own.
+            problem = (self.device.problem if isinstance(self.device, SocketCanDevice)
+                       else "USB adapter connection lost")
             self.disconnect_device()
             if problem:
                 self.show_problem(problem)
@@ -813,6 +817,9 @@ class MainWindow(QMainWindow):
         status = None
         bus_off = False
         inbox = self._inbox
+        # Every frame queued before this instant is in this batch, so Discovery deadlines
+        # checked against it never expire while their answer is still waiting in the inbox.
+        now = time.monotonic()
         while inbox:
             msg = inbox.popleft()
             if isinstance(msg, p.CanRx):
@@ -842,7 +849,7 @@ class MainWindow(QMainWindow):
                 self.trace_view.scrollToBottom()
         if bus_off:
             self.discovery.stop("CAN bus-off")
-        self.discovery.observe(frames)
+        self.discovery.observe(frames, now)
         self.trace.refresh_highlights()
         self.lin.add_events(lin_events)
         if status:

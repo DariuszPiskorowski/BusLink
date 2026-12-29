@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit
 from buslink.gui.app import MainWindow
 from buslink.gui.can_config import CanConfig, TxDefinition
 from buslink.gui.trace import COUNT_COLUMN
-from buslink.gui.transmit import COL_ACTIVE, COL_DESCRIPTION
+from buslink.gui.transmit import COL_ACTIVE, COL_DATA, COL_DESCRIPTION
 from buslink.protocol import CanFrame, CanRx
 from buslink.socketcan import CanFdFrame
 
@@ -287,3 +287,130 @@ def test_v1_descriptions_are_archived_without_matching_any_payload(app, window):
     assert loaded.legacy_descriptions == [legacy]
     assert list(loaded.descriptions.values()) == ["Nowy opis"]
     assert json.loads(path.read_text(encoding="utf-8"))["tx_frames"] == [tx]
+
+
+def _armed(panel):
+    return [r for r in range(panel.table.rowCount())
+            if panel.table.item(r, COL_ACTIVE).checkState() == Qt.CheckState.Checked]
+
+
+def test_cyclic_preference_is_saved_apart_from_the_armed_state(app):
+    from buslink.gui.transmit import CYCLIC_PREFERENCE_ROLE, TransmitPanel
+    panel = TransmitPanel()
+    sent = []
+    panel.send_frame.connect(sent.append)
+    panel.add_row("123", "01", 1)
+    panel.add_row("124", "02", 1, cyclic=True)
+    active = panel.table.item(0, COL_ACTIVE)
+    # Not connected: checking records the preference but arms nothing for a later connection.
+    active.setCheckState(Qt.CheckState.Checked)
+    assert [row.cyclic for row in panel.definitions()] == [True, True] and _armed(panel) == []
+    panel.enabled_for_sending = True
+    panel._tick()
+    assert sent == []
+    for row in (0, 1):
+        panel.table.item(row, COL_ACTIVE).setCheckState(Qt.CheckState.Checked)
+    panel._tick()
+    assert {frame.id for frame in sent} == {0x123, 0x124}
+    for reason in ("disconnect", "stop all", "invalid frame"):
+        if reason == "disconnect":
+            panel.enabled_for_sending = False
+            panel.enabled_for_sending = True  # reconnect
+        elif reason == "stop all":
+            panel.stop_all()
+        else:
+            for row in (0, 1):
+                panel.table.item(row, COL_DATA).setText("zz")
+            panel._tick()
+            for row in (0, 1):
+                panel.table.item(row, COL_DATA).setText("01")
+        sent.clear()
+        panel._tick()
+        assert sent == [] and _armed(panel) == [], reason
+        assert [row.cyclic for row in panel.definitions()] == [True, True], reason
+        assert panel.table.item(1, COL_ACTIVE).toolTip().startswith("Saved as cyclic")
+        for row in (0, 1):
+            panel.table.item(row, COL_ACTIVE).setCheckState(Qt.CheckState.Checked)
+    # An explicit uncheck updates the saved preference.
+    panel.table.item(0, COL_ACTIVE).setCheckState(Qt.CheckState.Unchecked)
+    assert [row.cyclic for row in panel.definitions()] == [False, True]
+    assert panel.table.item(1, COL_ACTIVE).data(CYCLIC_PREFERENCE_ROLE) is True
+    panel.enabled_for_sending = False
+    assert _armed(panel) == []
+    panel.table.selectRow(1)
+    panel.clear_selected_cyclic_preferences()
+    assert [row.cyclic for row in panel.definitions()] == [False, False]
+    assert _armed(panel) == []
+
+
+def test_usb_cyclic_tx_never_resumes_after_disconnect_loss_reconnect_or_profile_switch(app, window, tmp_path):
+    from buslink import SIM_URL
+    from buslink.fd_profile import CanProfile
+    win = window()
+    path = tmp_path / "settings" / "can.json"
+    win.port.setCurrentIndex(win.port.findData(SIM_URL))
+    win.transmit.add_row("321", "01", 5, description="USB cyclic")
+    active = win.transmit.table.item(0, COL_ACTIVE)
+    active.setCheckState(Qt.CheckState.Checked)  # not connected: saved preference only
+    wait_for(lambda: path.exists() and CanConfig(path).tx_frames[0].cyclic)
+    sent = []
+    win.transmit.send_frame.connect(sent.append)
+
+    def assert_silent():
+        sent.clear()
+        QTest.qWait(60)
+        assert sent == [] and _armed(win.transmit) == []
+        assert win.transmit.definitions()[0].cyclic
+
+    def arm():
+        active.setCheckState(Qt.CheckState.Checked)
+        wait_for(lambda: len(sent) > 2)
+        assert win.device is not None and win.transmit.definitions()[0].cyclic
+
+    win.connect_device()
+    assert_silent()  # a saved cyclic row waits for the user after connecting
+    arm()
+    win.disconnect_device()
+    assert_silent()
+    win.connect_device()
+    assert_silent()
+
+    arm()
+    with patch.object(win.device._transport, "read", side_effect=OSError("device unplugged")):
+        wait_for(lambda: win.device is None)
+    assert "USB adapter connection lost" in win.st_problem.text()
+    assert_silent()
+    win.connect_device()
+    assert win.device is not None
+    assert_silent()
+    win.disconnect_device()
+
+    # Switching to another profile and back restores the rows unarmed with their preference.
+    win._can_config.can_profiles["Body"] = CanProfile("Body", 125_000)
+    win._populate_can_profiles("")
+    win.can_profile.setCurrentIndex(win.can_profile.findData("Body"))
+    assert win.transmit.table.rowCount() == 0
+    win.can_profile.setCurrentIndex(0)
+    active = win.transmit.table.item(0, COL_ACTIVE)
+    assert _armed(win.transmit) == [] and win.transmit.definitions()[0].cyclic
+    win.close()
+    restored = CanConfig(path)
+    assert [(row.can_id, row.cyclic, row.description) for row in restored.tx_frames] == [
+        (0x321, True, "USB cyclic")]
+    assert restored.can_profile_frames == {"Body": []}
+
+
+def test_startup_survives_an_unavailable_configuration_folder(app):
+    with patch("buslink.gui.can_config.QStandardPaths.writableLocation", return_value=""):
+        config = CanConfig()
+        assert config.path is None and config.load_error == ""
+        with pytest.raises(OSError, match="no configuration folder"):
+            config.save([])
+        with patch("buslink.gui.app.available_channels", return_value=[]):
+            win = MainWindow()
+    try:
+        win.transmit.add_row()
+        wait_for(lambda: "no configuration folder" in win.st_problem.text())
+        assert win.transmit.table.rowCount() == 1
+    finally:
+        win.close()
