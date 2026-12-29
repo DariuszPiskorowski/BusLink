@@ -1,7 +1,10 @@
 import json
 import os
 from collections import deque
+from pathlib import Path
 from unittest.mock import patch
+
+from socketcan_fakes import fake_isotp_socket
 
 import pytest
 
@@ -75,7 +78,7 @@ def sweep_panel(first, last, library):
 
 def run(panel, ecu, clock_start=1.0, limit=500):
     clock = [clock_start]
-    with patch("buslink.gui.isotp_socket.socket.socket", return_value=ecu), \
+    with fake_isotp_socket(ecu), \
             patch("buslink.gui.discovery.time.monotonic", side_effect=lambda: clock[0]):
         panel.sweep_button.click()
         for _ in range(limit):
@@ -178,7 +181,7 @@ def test_stop_and_pause_during_sweep(app, tmp_path):
     ecu = Ecu({0x0000: ["62 00 00 01"]})
     panel = sweep_panel("0000", "FFFF", library)
     clock = [1.0]
-    with patch("buslink.gui.isotp_socket.socket.socket", return_value=ecu), \
+    with fake_isotp_socket(ecu), \
             patch("buslink.gui.discovery.time.monotonic", side_effect=lambda: clock[0]):
         panel.sweep_button.click()
         assert not panel.sweep_button.isEnabled() and panel.pause_button.isEnabled()
@@ -242,7 +245,10 @@ def test_open_did_folder_button(app, tmp_path):
     with patch("buslink.gui.discovery.did_library_folder", return_value=tmp_path), \
             patch("buslink.gui.discovery.QDesktopServices.openUrl", return_value=True) as opened:
         panel.open_libraries.click()
-    assert opened.call_args.args[0].toLocalFile() == str(tmp_path)
+    url = opened.call_args.args[0]
+    assert url.isLocalFile()
+    # QUrl uses forward slashes on every platform; compare paths, not strings.
+    assert Path(url.toLocalFile()) == tmp_path
 
 
 def test_sweep_stores_values_and_refreshes_known_dids(app, tmp_path):

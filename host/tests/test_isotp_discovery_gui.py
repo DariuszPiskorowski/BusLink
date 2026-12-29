@@ -4,6 +4,8 @@ import struct
 from collections import deque
 from unittest.mock import patch
 
+from socketcan_fakes import fake_isotp_socket
+
 import pytest
 
 pytest.importorskip("PySide6")
@@ -82,7 +84,7 @@ def wire_frame(can_id, data, tx=False):
 def test_native_read_uses_linux_isotp_and_padded_wire_example(app):
     transport = SimulatedIsoTp()
     panel = configure_panel(DiscoveryPanel())
-    with patch("buslink.gui.isotp_socket.socket.socket", return_value=transport) as create:
+    with fake_isotp_socket(transport) as create:
         panel.observe([])
         assert transport.writes == []
         panel.read_button.click()
@@ -109,7 +111,7 @@ def test_tester_present_is_serialized_with_multiframe_and_stops(app):
     panel = configure_panel(DiscoveryPanel())
     panel.extended_timeout.setValue(5000)
     panel.tester.setChecked(True)
-    with patch("buslink.gui.isotp_socket.socket.socket", return_value=transport), \
+    with fake_isotp_socket(transport), \
             patch("buslink.gui.discovery.time.monotonic", return_value=1) as clock:
         panel.observe([])
         assert not transport.writes
@@ -157,7 +159,7 @@ def test_periodic_session_stops_on_faults(app, reason):
     transport = SimulatedIsoTp()
     panel = configure_panel(DiscoveryPanel())
     panel.tester.setChecked(True)
-    with patch("buslink.gui.isotp_socket.socket.socket", return_value=transport), \
+    with fake_isotp_socket(transport), \
             patch("buslink.gui.discovery.time.monotonic", return_value=1) as clock:
         panel.read_button.click()
         if reason == "disconnect":
@@ -221,7 +223,7 @@ def test_main_window_uses_native_channel_and_bus_off_stops_keepalive(app, tmp_pa
     dev.connected, dev.fd, dev.channel = True, False, "can1"
     dev.lost_events = dev.dropped_events = 0
     with patch("buslink.gui.app.available_channels", return_value=["can1"]), \
-            patch("buslink.gui.isotp_socket.socket.socket", return_value=transport):
+            fake_isotp_socket(transport):
         window = MainWindow(tmp_path / "can.json")
         try:
             window._accept_connection(dev)
@@ -247,3 +249,19 @@ def test_main_window_uses_native_channel_and_bus_off_stops_keepalive(app, tmp_pa
             assert panel.message.text() == "CAN bus-off"
         finally:
             window.close()
+
+
+def test_production_guard_without_can_isotp_and_fake_constants_do_not_leak(monkeypatch):
+    from buslink.gui.isotp_socket import IsoTpSocket
+    from socketcan_fakes import LINUX_SOCKETCAN
+    monkeypatch.delattr(socket, "CAN_ISOTP", raising=False)
+    monkeypatch.delattr(socket, "AF_CAN", raising=False)
+    with patch("buslink.gui.isotp_socket.socket.socket") as create:
+        with pytest.raises(OSError, match="ISO-TP is unavailable"):
+            IsoTpSocket("can1", TX_ID, RX_ID, False, False)
+    create.assert_not_called()
+    with fake_isotp_socket(SimulatedIsoTp()) as create:
+        assert (socket.AF_CAN, socket.CAN_ISOTP) == (LINUX_SOCKETCAN["AF_CAN"], LINUX_SOCKETCAN["CAN_ISOTP"])
+        IsoTpSocket("can1", TX_ID, RX_ID, False, False).close()
+        create.assert_called_once_with(socket.AF_CAN, socket.SOCK_DGRAM, socket.CAN_ISOTP)
+    assert not hasattr(socket, "CAN_ISOTP") and not hasattr(socket, "AF_CAN")
