@@ -293,6 +293,30 @@ def test_pending_simulator_acks_do_not_block_gui_dispatch(app, window):
 
 
 @needs_qt
+def test_closed_windows_stop_their_timers_and_leave_dispatch_to_the_open_window(app, window, tmp_path):
+    # The local suite retained closed windows with active timers. Keep references here and
+    # verify that only the open window runs its timers and drains the diagnostic response.
+    from PySide6.QtCore import QTimer
+    from buslink.gui.app import MainWindow
+    closed = []
+    for index in range(3):
+        with patch("buslink.gui.app.available_channels", return_value=[]):
+            other = MainWindow(tmp_path / f"closed{index}.json")
+        other.port.setCurrentIndex(other.port.findData(SIM_URL))
+        other.connect_device()
+        assert other._ui_timer.isActive() and other.transmit._timer.isActive()
+        other.close()
+        closed.append(other)
+    for other in closed:
+        assert [timer.objectName() or repr(timer) for timer in other.findChildren(QTimer)
+                if timer.isActive()] == []
+        assert other.device is None and not other.sender.isRunning()
+    assert window._ui_timer.isActive()  # the open window keeps its normal periodic pump
+    row = _read(app, window, "22", "F190")
+    assert row.status == "Positive" and row.raw_tx == (single_frame(b"\x22\xF1\x90", False), PADDED_FC)
+
+
+@needs_qt
 def test_usb_sweep_writes_only_positive_answers_to_library(app, window, tmp_path):
     from buslink.gui.did_library import DiagnosticAddress, library_dids
     from buslink.gui.discovery import SWEEP_MODE

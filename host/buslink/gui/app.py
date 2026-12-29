@@ -880,6 +880,9 @@ class MainWindow(QMainWindow):
         self.stop_log()
         self.disconnect_device()
         self.sender.stop()
+        # A closed window can outlive closeEvent. Stop its periodic work on the GUI thread.
+        for timer in self.findChildren(QTimer):
+            timer.stop()
         super().closeEvent(event)
 
 
