@@ -9,7 +9,8 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - CI installs PyYAML for this job
     yaml = None
 
-EXPECTED = {"ci-host.yml", "ci-protocol.yml", "ci-firmware.yml", "build-windows.yml", "release.yml"}
+OWNER_DRAFT = "build-owner-portable.yml"
+EXPECTED = {"ci-host.yml", "ci-protocol.yml", "ci-firmware.yml", "build-windows.yml", "release.yml", OWNER_DRAFT}
 PINNED = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@]+)?@[0-9a-f]{40}$")
 UNSAFE_IN_RUN = ("${{ inputs.", "${{ github.event", "${{ github.head_ref", "${{ steps.")
 
@@ -42,7 +43,10 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertEqual(doc.get("permissions"), {"contents": "read"})
                 for job_id, job in doc["jobs"].items():
                     perms = job.get("permissions", {})
-                    self.assertNotIn("write", str(perms), f"{job_id} requests write access")
+                    if name == OWNER_DRAFT and job_id == "owner-draft":
+                        self.assertEqual(perms, {"contents": "write"})
+                    else:
+                        self.assertNotIn("write", str(perms), f"{job_id} requests write access")
 
     def test_no_dangerous_triggers_secrets_or_self_hosted(self):
         for name, path in self.files.items():
@@ -52,7 +56,8 @@ class WorkflowPolicyTest(unittest.TestCase):
                 self.assertNotIn("secrets.", text)
                 self.assertNotIn("self-hosted", text)
                 self.assertNotIn("GITHUB_TOKEN", text)
-                self.assertNotIn("contents: write", text)
+                if name != OWNER_DRAFT:
+                    self.assertNotIn("contents: write", text)
 
     def test_runners_are_github_hosted(self):
         allowed = {"ubuntu-24.04", "windows-2025", "windows-11-arm", "${{ matrix.os }}"}
@@ -136,8 +141,38 @@ class WorkflowPolicyTest(unittest.TestCase):
         text = self.files["release.yml"].read_text(encoding="utf-8")
         self.assertNotRegex(text, r"(gh release|softprops|create-release|git push|git tag)")
 
+    def test_owner_draft_is_manual_and_guarded(self):
+        doc = self.docs[OWNER_DRAFT]
+        self.assertEqual(set(triggers(doc)), {"workflow_dispatch"})
+        self.assertEqual(set(doc["jobs"]), {"owner-draft"})
+        job = doc["jobs"]["owner-draft"]
+        self.assertEqual(job["permissions"], {"contents": "write"})
+        for condition in ("github.repository == 'DariuszPiskorowski/BusLink'",
+                          "github.event_name == 'workflow_dispatch'",
+                          "github.ref == 'refs/heads/main'", "github.ref_protected",
+                          "github.actor == github.repository_owner",
+                          "github.triggering_actor == github.repository_owner"):
+            self.assertIn(condition, job["if"])
+        steps = job["steps"]
+        runs = [step.get("run", "") for step in steps]
+        build = next(i for i, r in enumerate(runs) if "build_windows.py --arch x64 --onefile" in r)
+        verify = next(i for i, r in enumerate(runs) if "verify_windows_bundle.py" in r and "--smoke" in r)
+        draft = next(i for i, r in enumerate(runs) if "create_owner_draft.py" in r)
+        self.assertLess(build, verify)
+        self.assertLess(verify, draft)
+        self.assertEqual(steps[draft]["env"], {"GH_TOKEN": "${{ github.token }}"})
+        self.assertEqual(draft, len(steps) - 1)
+        for i, step in enumerate(steps):
+            self.assertFalse(str(step.get("uses", "")).startswith("actions/upload-artifact@"))
+            if i != draft:
+                self.assertNotIn("GH_TOKEN", step.get("env", {}))
+        for name, _, step in self.steps():
+            if name != OWNER_DRAFT:
+                self.assertNotIn("create_owner_draft.py", step.get("run", ""))
+                self.assertNotIn("GH_TOKEN", step.get("env", {}))
+
     def test_called_workflows_accept_ref(self):
-        for name in EXPECTED - {"release.yml"}:
+        for name in EXPECTED - {"release.yml", OWNER_DRAFT}:
             with self.subTest(workflow=name):
                 call = triggers(self.docs[name])["workflow_call"]
                 self.assertIn("ref", call["inputs"])

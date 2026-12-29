@@ -1,7 +1,7 @@
 # LGPLv3 compliance plan for the Windows bundles
 
-Status: **plan only.** None of the three Windows forms is approved for distribution; the CI keeps
-building and verifying them but uploads only validation metadata (see
+Status: **plan only.** None of the three Windows forms is approved for **public distribution**; ordinary CI keeps
+building and verifying them but uploads only validation metadata (an unpublished owner-test draft is a separate internal workflow; see
 [../../ci.md](../../ci.md#windows-binaries-policy)). This plan lists what each form must contain
 and which tests must pass before an owner can approve it. It is not legal advice and claims no
 compliance today.

@@ -56,7 +56,11 @@ STM32_Programmer_CLI -c port=SWD mode=UR -w build/fw/buslink.hex -v -rst
 `BusLink-Portable-x64.exe`, but they are not distributed until the LGPL requirements in
 [ci.md](ci.md#windows-binaries-policy) are met.
 
-For your own local testing, download or clone the full source tree and open PowerShell in its
+For the repository owner's bench tests, open **Actions → Build owner portable EXE → Run workflow**
+(on protected `main`), then download `BusLink-Portable-x64.exe` from the unpublished draft linked
+in the successful run's summary. Do not publish or share that draft. See [CI policy](ci.md#owner-only-portable-test-build-unpublished-draft).
+
+Alternatively, for your own local testing, download or clone the full source tree and open PowerShell in its
 root. Use native Python 3.13 (the version used by CI). The following creates a separate,
 build environment without installing dependencies into your global Python. Use a fresh checkout
 or a new `.venv-build` directory:

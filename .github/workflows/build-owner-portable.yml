@@ -1,0 +1,63 @@
+name: Build owner portable EXE
+
+# Developer-only, unpublished Windows test build. Never creates a public release or
+# an Actions artifact containing the executable. Public distribution remains gated.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: buslink-owner-portable
+  cancel-in-progress: false
+
+jobs:
+  owner-draft:
+    if: >-
+      github.repository == 'DariuszPiskorowski/BusLink' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm exact checked-out commit
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw "Checkout SHA differs" }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          architecture: x64
+      - name: Check native x64 Python
+        run: python tools/ci/check_python_arch.py --expect x64
+      - name: Install pinned build environment
+        run: >-
+          python -m pip install --require-hashes --only-binary=:all:
+          -r packaging/windows/requirements-build.txt
+      - name: Install BusLink from source
+        run: python -m pip install --no-deps --no-build-isolation ./host
+      - name: Check native PyInstaller bootloader
+        run: python tools/ci/check_bootloader.py --expect x64
+      - name: GUI smoke test from installed package
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tools/ci/gui_smoke.py
+      - name: Build full portable EXE
+        run: python tools/ci/build_windows.py --arch x64 --onefile
+      - name: Verify the executable and start the packaged GUI
+        run: >-
+          python tools/ci/verify_windows_bundle.py --machine x64
+          --onefile dist/BusLink-Portable-x64.exe --artifact dist/BusLink-Portable-x64.exe
+          --smoke --json out/owner-draft/portable-validation.json
+      - name: Create unpublished owner-test draft and verify downloaded assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/ci/create_owner_draft.py
