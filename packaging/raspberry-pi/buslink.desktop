@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BusLink
+Comment=CAN / CAN FD Analyzer
+Exec=/home/pi/.local/bin/buslink-launch
+TryExec=/home/pi/.local/bin/buslink-launch
+Icon=buslink
+Terminal=false
+Categories=Development;

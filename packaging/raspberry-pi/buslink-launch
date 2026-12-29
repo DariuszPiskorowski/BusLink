@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Run BusLink as a desktop user." >&2
+    exit 1
+fi
+
+exec sg buslink-can -c 'exec "$HOME/.venvs/buslink/bin/buslink-gui"'

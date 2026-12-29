@@ -31,6 +31,9 @@ buslink-gui                  # desktop app; pick "Simulator" or a real COM port
 
 The simulator speaks the real wire protocol, so everything above works without hardware.
 
+The desktop app's **Discovery** tab (UDS reads, DID sweeps and DID libraries) is described in
+[host/README.md](host/README.md#discovery-tab-uds-diagnostics).
+
 ## Protocol
 
 USB CDC-ACM; packets `type | seq | len | payload | crc16`, COBS-framed with a 0x00 delimiter.

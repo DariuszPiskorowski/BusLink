@@ -6,6 +6,8 @@ reference for the firmware's behaviour.
 
 Simulated bus:
   * CAN: a few periodic ECU frames, plus an OBD-II responder on 0x7DF/0x7E0 -> 0x7E8.
+    The same physical address answers read-only UDS (0x22, 0x19 02, 0x3E) with invented
+    values; long answers use ISO-TP segmentation and wait for the tester's flow control.
   * LIN: slave nodes answering IDs 0x10 and 0x21.
 """
 from __future__ import annotations
@@ -24,6 +26,19 @@ SIM_UID = bytes.fromhex("42554c53494d303030303031")  # "BULSIM000001"
 SIM_NAME = "BusLink Simulator"
 
 COMMAND_TYPES = {int(t) for t in p.MsgType if t < 0x80}
+
+UDS_REQUEST_ID, UDS_RESPONSE_ID = 0x7E0, 0x7E8
+UDS_PADDING = b"\x55"
+# Invented simulator values only. They identify no real vehicle or ECU.
+SIM_DIDS = {
+    0xF187: b"SIM-PART-0001",
+    0xF18C: b"SIM000001",
+    0xF190: b"SIMULATEDVIN0001X",
+    0x0100: bytes.fromhex("12 34"),
+    0x0200: bytes(range(120)),  # 18 consecutive frames: the sequence number wraps
+}
+SIM_PENDING_DID = 0x0101       # answers NRC 78 (response pending) before the value
+SIM_DTCS = (bytes.fromhex("C1 23 45 09"), bytes.fromhex("01 02 03 08"))
 
 
 class SimDevice:
@@ -47,6 +62,7 @@ class SimDevice:
         self.lin_responses: dict[int, tuple[bytes, p.LinChecksum]] = {}
         self._schedule_due: dict[int, float] = {}
         self._counter = 0
+        self._uds_segments: list[bytes] = []  # consecutive frames waiting for flow control
 
     # ------------------------------------------------------------ helpers
 
@@ -115,6 +131,7 @@ class SimDevice:
 
     def _on_CanClose(self, msg):
         self.can_open = False
+        self._uds_segments.clear()
         return None
 
     def _on_CanTx(self, msg: p.CanTx):
@@ -133,6 +150,7 @@ class SimDevice:
             self._bus_rx(p.CanFrame(frame.id, frame.data, frame.extended, frame.remote, frame.dlc))
         else:
             self._obd_responder(frame)
+            self._uds_responder(frame)
 
     def _on_CanFilter(self, msg: p.CanFilter):
         if msg.index == p.FILTER_CLEAR_ALL:
@@ -206,7 +224,7 @@ class SimDevice:
         """Answers OBD-II mode 01 requests like an engine ECU."""
         if frame.extended or frame.id not in (0x7DF, 0x7E0) or len(frame.data) < 3:
             return
-        if frame.data[1] != 0x01:
+        if frame.data[:2] != b"\x02\x01":
             return
         pid = frame.data[2]
         values = {
@@ -221,6 +239,55 @@ class SimDevice:
         data = bytes([len(payload)]) + payload
         data = data.ljust(8, b"\x55")
         self._bus_rx(p.CanFrame(0x7E8, data))
+
+    def _uds_send(self, payload: bytes) -> None:
+        if len(payload) <= 7:
+            self._uds_segments = []
+            self._bus_rx(p.CanFrame(UDS_RESPONSE_ID, (bytes((len(payload),)) + payload).ljust(8, UDS_PADDING)))
+            return
+        self._uds_segments = [
+            bytes((0x20 | (n & 0xF),)) + payload[i:i + 7]
+            for n, i in enumerate(range(6, len(payload), 7), 1)
+        ]
+        self._bus_rx(p.CanFrame(UDS_RESPONSE_ID, bytes((0x10 | len(payload) >> 8, len(payload) & 0xFF))
+                                + payload[:6]))
+
+    def _uds_responder(self, frame: p.CanFrame) -> None:
+        """Read-only diagnostic node on the simulated bus (physical addressing, 11-bit)."""
+        data = frame.data
+        if frame.extended or frame.remote or frame.id != UDS_REQUEST_ID or not data:
+            return
+        kind, length = data[0] >> 4, data[0] & 0xF
+        if kind == 3:
+            segments, self._uds_segments = self._uds_segments, []
+            if length == 0:  # ContinueToSend; block size 0 sends the rest
+                for segment in segments:
+                    self._bus_rx(p.CanFrame(UDS_RESPONSE_ID, segment.ljust(8, UDS_PADDING)))
+            elif length == 1:  # Wait: keep the remaining frames for the next flow control
+                self._uds_segments = segments
+            return
+        if kind != 0 or not 0 < length <= len(data) - 1:
+            return
+        request = data[1:1 + length]
+        sid = request[0]
+        if sid == 0x01:
+            return  # OBD-II mode 01 is answered by the OBD responder
+        if sid == 0x3E and request[1:] == b"\x00":
+            self._uds_send(b"\x7E\x00")
+        elif sid == 0x22 and len(request) == 3:
+            did = int.from_bytes(request[1:], "big")
+            if did == SIM_PENDING_DID:
+                self._uds_send(b"\x7F\x22\x78")
+                self._uds_send(b"\x62" + request[1:] + b"\x5A")
+            elif did in SIM_DIDS:
+                self._uds_send(b"\x62" + request[1:] + SIM_DIDS[did])
+            else:
+                self._uds_send(b"\x7F\x22\x31")
+        elif sid == 0x19 and len(request) == 3 and request[1] == 0x02:
+            mask = request[2]
+            self._uds_send(b"\x59\x02\xFF" + b"".join(d for d in SIM_DTCS if d[3] & mask))
+        elif sid != 0x7F:
+            self._uds_send(bytes((0x7F, sid, 0x11)))  # serviceNotSupported: never writes
 
     def tick(self) -> None:
         """Called periodically by the traffic thread to generate bus traffic."""
