@@ -1,8 +1,8 @@
 # Continuous integration and releases
 
 All workflows live in `.github/workflows/`. They run on GitHub-hosted runners only, use
-`permissions: contents: read`, check out code with `persist-credentials: false`, use no
-secrets and no `pull_request_target`, and pin every action to a full commit SHA (the
+`permissions: contents: read` by default, check out code with `persist-credentials: false`, use no
+repository secrets and no `pull_request_target`, and pin every action to a full commit SHA (the
 release tag is given in a comment next to it). Helper scripts are in `tools/ci/`; they use
 the Python standard library unless stated otherwise and are covered by
 `tools/ci/tests/` (run in the `ci-host` static job).
@@ -16,8 +16,9 @@ the Python standard library unless stated otherwise and are covered by
 | `ci-firmware.yml` | same | The firmware is built from source with Ubuntu's `arm-none-eabi` GCC, binutils and newlib, using `firmware/CMakeLists.txt` and the repository toolchain file `firmware/cmake/arm-none-eabi.cmake` with Ninja. `firmware/bin` is deleted first, so prebuilt images can never be reused. `tools/ci/verify_firmware.py` then checks ELF class/machine, entry point = `Reset_Handler` (Thumb), the vector table at `0x08000000` (initial SP = `_estack`, reset vector = entry, all handlers Thumb and inside the image), flash/RAM use against the linker regions, every Intel HEX record checksum, HEX start address = entry, HEX/BIN address and content equality, and BIN = ELF load image. The entry point is cross-checked with `arm-none-eabi-readelf`. |
 | `build-windows.yml` | same | Builds the desktop app with a pinned, hash-checked toolchain (`packaging/windows/requirements-build.txt`: PySide6-Essentials 6.12.1, shiboken6 6.12.1, PyInstaller 6.22.3, ...) on native runners and verifies it: native interpreter, native PyInstaller bootloader, offscreen GUI smoke from the installed package, COFF machine of every EXE/DLL/PYD (for onefile: every DLL/PYD embedded in the archive), bundled Qt platform plugin and licence files, and an offscreen start of the built executable (`--ci-gui-smoke`, from the extracted ZIP for onedir) that opens the real window, receives simulator frames and disconnects on close. Computes SHA-256 of each artifact. |
 | `release.yml` | manual only (`workflow_dispatch`) | See "Releases". |
+| `build-owner-portable.yml` | manual only, repository owner on protected main | Rebuilds and verifies the native x64 portable EXE and creates an **unpublished owner-test draft**. No public binary artifact. |
 
-Expected outputs of the Windows build (kept on the runner, see policy below):
+Expected outputs of the ordinary Windows build (kept on the runner, see policy below):
 
 | Runner | Form | File |
 |---|---|---|
@@ -33,7 +34,7 @@ Expected outputs of the Windows build (kept on the runner, see policy below):
 | `windows-validation-<arch>-<form>` | validation JSON (artifact SHA-256 and size, PE machine counts, per-file manifest or onefile archive listing, GUI smoke result), `pip freeze`, commit, SHA-256 | 14 days |
 | `buslink-<version>-candidate` (release only) | the `firmware` artifact of the same run (tested ELF/BIN/HEX bound to the commit), Windows validation metadata, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `CHANGELOG.md`, `INSTALL.md`, `RELEASE.json`, `SHA256SUMS.txt` | 30 days |
 
-Every upload step is preceded by `tools/ci/check_upload_policy.py`, which fails if the
+Every Actions artifact upload step is preceded by `tools/ci/check_upload_policy.py`, which fails if the
 directory contains anything other than text/JSON metadata, and also inspects file contents for PE executables and ZIP archives.
 Firmware images (`.elf`, `.bin`, `.hex`; never the `.map`) are accepted only by the
 `ci-firmware` and `release` uploads (`--allow-firmware`), and only when each image is
@@ -66,9 +67,9 @@ tests): [windows/lgpl/README.md](windows/lgpl/README.md).
 Windows bundles contain Qt, PySide6 and shiboken6 (LGPL-3.0-only chosen, see
 `THIRD_PARTY_NOTICES.md`). Until a bundle has been approved as LGPL-compliant:
 
-1. **No Windows binary is uploaded** - not as an Actions artifact, not to a release, not
-   anywhere else. The workflow builds, verifies and hashes them, then the runner is
-   discarded. Only the validation metadata listed above is uploaded.
+1. **No Windows binary is publicly uploaded**. The ordinary CI and release-candidate
+   workflows upload only the validation metadata listed above. The sole internal testing
+   exception is the owner-test draft described below; it does not grant public release approval.
 2. Approval requires, for each form separately:
    - the complete licence texts (GPL-3.0, LGPL-3.0) and all Qt/PySide6/shiboken6 and
      third-party notices inside the bundle;
@@ -81,9 +82,29 @@ Windows bundles contain Qt, PySide6 and shiboken6 (LGPL-3.0-only chosen, see
 3. The onedir ZIPs and the onefile EXE are approved separately. A onefile executable
    unpacks its libraries to a temporary directory at every start, so library replacement
    must be demonstrated for it specifically; no compliance is claimed for it today.
-4. Enabling an upload is a reviewed change to `build-windows.yml` and
+4. Enabling a **public** upload is a reviewed change to `build-windows.yml` and
    `tools/ci/check_upload_policy.py` - there is deliberately no variable or input that
    turns it on.
+
+### Owner-only portable test build (unpublished draft)
+
+The repository owner can run **Build owner portable EXE** on protected `main` from GitHub Actions.
+This dedicated manual workflow is the only one with a job-level `contents: write` permission.
+It uses the same pinned x64 build and real packaged GUI smoke test as ordinary CI. The upload
+helper independently rejects non-owner, non-manual, non-protected-main contexts and requires a
+matching SHA-256 and successful onefile validation. It creates a new release with `--draft`
+unconditionally (unique run-specific tag/title), then verifies draft state and downloads the assets
+back to compare their SHA-256 hashes. GitHub lists unpublished releases only to users with write
+access; do not grant such access to recipients of this internal test build. No EXE is uploaded as a
+public Actions artifact, and no workflow publishes a release.
+
+1. Open Actions → **Build owner portable EXE** → Run workflow → main.
+2. Wait for the workflow to succeed, then open its summary link or the repository Releases page
+   while logged in as owner.
+3. Open the **DO NOT PUBLISH - BusLink owner test** draft and download
+   `BusLink-Portable-x64.exe` and `SHA256SUMS.txt`. `portable-validation.json` records the build audit.
+4. Do not select Publish release or share the draft assets. Delete old owner-test drafts when no
+   longer needed. Public redistribution remains subject to the per-form LGPL review above.
 
 ## Releases
 

@@ -1,7 +1,9 @@
 """Refuse to upload anything that is not cleared for publication.
 
-Windows application binaries (Qt/PySide6 bundles) must not leave the runner until an
-LGPL-compliant bundle has been approved (see docs/ci.md, "Windows binaries policy").
+Windows application binaries (Qt/PySide6 bundles) must not be uploaded as public artifacts
+until an LGPL-compliant bundle has been approved (see docs/ci.md, "Windows binaries policy").
+The distinct owner-only unpublished draft workflow has its own strict checks and never uses
+this public artifact guard to approve binary uploads.
 This guard runs right before every upload step and fails if the directory to be uploaded
 contains executables, libraries, archives or installers.
 
