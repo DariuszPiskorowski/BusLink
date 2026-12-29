@@ -19,6 +19,13 @@ from buslink.protocol import CanFrame, CanRx, CanTxDone
 from buslink.socketcan import CanFdFrame
 
 
+COLOR_TOLERANCE = 8  # per RGB channel
+
+
+def _near(color, target, tolerance=COLOR_TOLERANCE):
+    return all(abs(a - b) <= tolerance for a, b in zip(color.getRgb()[:3], target.getRgb()[:3]))
+
+
 @pytest.fixture(scope="module")
 def app():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -148,8 +155,12 @@ def test_trace_controls_record_and_render_only_changed_byte(app, tmp_path, theme
             win.trace_view.itemDelegateForColumn(DATA_COLUMN).paint(painter, option, index)
         finally:
             painter.end()
+        theme = THEMES[theme_name]
+        # Font rasterisation (hinting, gamma) shifts glyph cores by a few levels per channel,
+        # e.g. #fbce64 for #ffd166; a tight tolerance still rejects the unchanged text colour.
+        assert not _near(QColor(theme.text), QColor(theme.changed))
         gold_pixels = [x for x in range(image.width()) for y in range(image.height())
-                       if image.pixelColor(x, y) == QColor(THEMES[theme_name].changed)]
+                       if _near(image.pixelColor(x, y), QColor(theme.changed))]
         char_width = option.fontMetrics.horizontalAdvance("0")
         assert gold_pixels
         assert min(gold_pixels) >= 3 * char_width

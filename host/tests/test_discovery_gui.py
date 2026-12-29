@@ -184,7 +184,7 @@ def test_manual_read_requires_supported_service_and_explicit_address(app):
     panel.request_id.setText("7E0")
     panel.read_button.click()
     panel.read_button.click()
-    assert [(frame.id, frame.data) for frame in sent] == [(0x7E0, bytes.fromhex("03 19 02 FF"))]
+    assert [(frame.id, frame.data) for frame in sent] == [(0x7E0, bytes.fromhex("03 19 02 FF AA AA AA AA"))]
     panel.observe([(CanFrame(0x7E8, bytes.fromhex("03 7F 19 31")), False)])
     assert panel.model.rows[-1].status == "NRC 31"
     panel.read_button.click()
@@ -202,7 +202,7 @@ def test_manual_22_pending_address_filter_and_timeout(app):
     with patch("buslink.gui.discovery.time.monotonic", return_value=0) as clock:
         panel.read_button.click()
         frame, cancelled = sent[0]
-        assert frame.data == bytes.fromhex("03 22 F1 90")
+        assert frame.data == bytes.fromhex("03 22 F1 90 AA AA AA AA")
         panel.observe([(CanFrame(0x7E9, bytes.fromhex("04 62 F1 90 01")), False),
                        (CanFrame(0x7E8, bytes.fromhex("04 62 F1 91 01")), False),
                        (CanFrame(0x7E8, bytes.fromhex("03 7F 22 78")), False)])
@@ -234,10 +234,10 @@ def test_manual_dtc_over_real_gui_sender_with_simulated_ecu(app, tmp_path):
 
     def send(frame):
         assert (frame.id, frame.extended) == (tx_id, True)
-        if frame.data == bytes.fromhex("03 19 02 FF"):
+        if frame.data == bytes.fromhex("03 19 02 FF AA AA AA AA"):
             window._inbox.append(CanRx(CanFrame(rx_id, bytes.fromhex("10 0B 59 02 FF 12 34 56"),
                                                  extended=True)))
-        elif frame.data == bytes.fromhex("30 00 05"):
+        elif frame.data == bytes.fromhex("30 00 05 AA AA AA AA AA"):
             window._inbox.append(CanRx(CanFrame(rx_id, bytes.fromhex("21 08 AB CD EF 09"),
                                                  extended=True)))
         else:
@@ -261,7 +261,7 @@ def test_manual_dtc_over_real_gui_sender_with_simulated_ecu(app, tmp_path):
             app.processEvents()
             time.sleep(0.005)
         assert [call.args[0].data for call in dev.send.call_args_list] == [
-            bytes.fromhex("03 19 02 FF"), bytes.fromhex("30 00 05"),
+            bytes.fromhex("03 19 02 FF AA AA AA AA"), bytes.fromhex("30 00 05 AA AA AA AA AA"),
         ]
         row = panel.model.rows[-1]
         assert row.response == bytes.fromhex("59 02 FF 12 34 56 08 AB CD EF 09")
@@ -312,7 +312,7 @@ def test_manual_read_spaced_did_and_29_bit_can_ids(app, did):
     panel.extended.setChecked(True)
     panel.read_button.click()
     assert [(frame.id, frame.extended, frame.data) for frame in sent] == [
-        (0x1BFE2200, True, bytes.fromhex("03 22 49 7C")),
+        (0x1BFE2200, True, bytes.fromhex("03 22 49 7C AA AA AA AA")),
     ]
     reply = bytes.fromhex("04 62 49 7C 01")
     panel.observe([(CanFrame(0x1BFE2202, reply, extended=True), False)])

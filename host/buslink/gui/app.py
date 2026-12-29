@@ -19,11 +19,12 @@ from .. import __version__
 from .. import protocol as p
 from ..device import Device, DeviceError
 from ..logfile import open_writer
-from ..fd_profile import FDProfile
+from ..fd_profile import CanProfile, FDProfile
+from .can_profiles import CREATE, CREATE_FROM_CURRENT, DELETE, DUPLICATE, UPDATE, CanProfileDialog
 from .fd_profiles import ProfileDialog
 from ..socketcan import DEFAULT_DATA_BITRATE, URL_PREFIX, CanFdFrame, SocketCanDevice, available_channels
 from ..transport import SIM_URL, list_ports
-from .can_config import CanConfig, ConnectionSettings
+from .can_config import CanConfig, ConnectionSettings, classic_rows
 from .discovery import DiscoveryPanel
 from .lin import LinPanel
 from .theme import THEMES, apply_theme, mono_font, toggle_icon
@@ -87,7 +88,8 @@ class MainWindow(QMainWindow):
         self._invalid_filter = False
         self._config_dirty = False
         self._tx_config_dirty = False
-        self._tx_profile = ""
+        # "" is the default TX list; ("fd", name) and ("can", name) select a profile's own list.
+        self._tx_profile: str | tuple[str, str] = ""
         self._config_error = self._can_config.load_error
         self._inbox: collections.deque = collections.deque()
         self._log_fh = None
@@ -122,12 +124,13 @@ class MainWindow(QMainWindow):
         self.bitrate.setCurrentIndex(self.bitrate.findData(settings.bitrate))
         self.interface.setCurrentIndex(int(settings.fd))
         self._populate_profiles(settings.fd_profile)
+        self._populate_can_profiles(self._can_config.can_profile)
         self.refresh_ports()
         self._set_connected(False)
         self.port.currentIndexChanged.connect(self._remember_port_selection)
         self.port.lineEdit().editingFinished.connect(self._remember_connection)
         self.bitrate.currentIndexChanged.connect(self._remember_connection)
-        for combo in (self.interface, self.fd_profile):
+        for combo in (self.interface, self.fd_profile, self.can_profile):
             combo.currentIndexChanged.connect(self._update_interface_controls)
             combo.currentIndexChanged.connect(self._remember_connection)
 
@@ -157,6 +160,10 @@ class MainWindow(QMainWindow):
         self.fd_profile = QComboBox()
         self.fd_profile.setMinimumContentsLength(16)
         self.fd_profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.can_profile = QComboBox()
+        self.can_profile.setMinimumContentsLength(16)
+        self.can_profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.can_profile.setToolTip("Classic CAN profile: its own bit rate and TX frames")
         self.profile_btn = QPushButton("Profiles…")
         self.profile_btn.clicked.connect(self._edit_profile)
         self.connect_btn = QPushButton("Connect")
@@ -166,7 +173,8 @@ class MainWindow(QMainWindow):
 
         for label, w in (("Port", self.port), (None, refresh), ("Interface", self.interface),
                          ("Bit rate", self.bitrate), ("Mode", self.mode),
-                         (None, self.fd_profile), (None, self.profile_btn), (None, self.connect_btn)):
+                         (None, self.fd_profile), (None, self.can_profile), (None, self.profile_btn),
+                         (None, self.connect_btn)):
             if label:
                 label_action = tb.addWidget(QLabel(label))
             action = tb.addWidget(w)
@@ -176,6 +184,8 @@ class MainWindow(QMainWindow):
                 self._rate_actions = (label_action, action)
             if w is self.fd_profile:
                 self._profile_action = action
+            if w is self.can_profile:
+                self._can_profile_action = action
             if w is self.profile_btn:
                 self._edit_action = action
             if w is self.interface:
@@ -364,19 +374,27 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ connection
 
+    def _tx_store(self, key):
+        """The dict holding the TX list of ``key`` and the name inside it (None: default list)."""
+        if not key:
+            return None, None
+        kind, name = key
+        return (self._can_config.can_profile_frames if kind == "can"
+                else self._can_config.profile_frames), name
+
     def _capture_tx_frames(self):
+        store, name = self._tx_store(self._tx_profile)
         if self._tx_config_dirty:
             rows = self.transmit.definitions()
-            if self._tx_profile:
-                self._can_config.profile_frames[self._tx_profile] = rows
-            else:
+            if store is None:
                 self._can_config.tx_frames = rows
+            else:
+                store[name] = classic_rows(rows) if store is self._can_config.can_profile_frames else rows
             self._tx_config_dirty = False
-        return (self._can_config.profile_frames[self._tx_profile] if self._tx_profile
-                else self._can_config.tx_frames)
+        return self._can_config.tx_frames if store is None else store[name]
 
-    def _switch_tx_frames(self, name):
-        if name == self._tx_profile:
+    def _switch_tx_frames(self, key):
+        if key == self._tx_profile:
             return True
         try:
             # A user can switch before the delayed save fires.
@@ -384,14 +402,43 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             self.st_problem.setText(f"Correct the frame before switching profiles: {exc}")
             return False
+        store, name = self._tx_store(key)
         rows = self._can_config.tx_frames
-        if name:
-            rows = self._can_config.profile_frames.setdefault(name, rows.copy())
+        if store is self._can_config.profile_frames:
+            rows = store.setdefault(name, rows.copy())
+        elif store is not None:
+            rows = store.setdefault(name, [])
         with QSignalBlocker(self.transmit):
+            # Rows are restored with cyclic sending off; the saved preference only marks them.
             self.transmit.table.setRowCount(0)
             self.transmit.restore(rows)
-        self._tx_profile = name
+        self._tx_profile = key
         return True
+
+    def _selected_tx_key(self):
+        """TX list that belongs to the interface and profile selected in the toolbar."""
+        if self._port_url().startswith(URL_PREFIX) and self.interface.currentData():
+            name = self.fd_profile.currentData()
+            return ("fd", name) if name else ""
+        name = self.can_profile.currentData()
+        return ("can", name) if name else ""
+
+    def _selected_can_profile(self) -> CanProfile | None:
+        if self._port_url().startswith(URL_PREFIX) and self.interface.currentData():
+            return None
+        return self._can_config.can_profiles.get(self.can_profile.currentData())
+
+    def _selected_bitrate(self) -> int:
+        profile = self._selected_can_profile()
+        return profile.bitrate if profile is not None else self.bitrate.currentData()
+
+    def _populate_can_profiles(self, selected):
+        with QSignalBlocker(self.can_profile):
+            self.can_profile.clear()
+            self.can_profile.addItem("No profile · default TX", "")
+            for name, profile in self._can_config.can_profiles.items():
+                self.can_profile.addItem(f"{name} · {_fmt_bitrate(profile.bitrate)}", name)
+            self.can_profile.setCurrentIndex(max(0, self.can_profile.findData(selected)))
 
     def _populate_profiles(self, selected):
         with QSignalBlocker(self.fd_profile):
@@ -403,6 +450,9 @@ class MainWindow(QMainWindow):
             self.fd_profile.setCurrentIndex(self.fd_profile.findData(selected))
 
     def _edit_profile(self):
+        if not (self._port_url().startswith(URL_PREFIX) and self.interface.currentData()):
+            self._edit_can_profile()
+            return
         profiles = self._can_config.fd_profiles
         source = profiles.get(self.fd_profile.currentData())
         dialog = ProfileDialog(source or FDProfile("Default", self.bitrate.currentData(),
@@ -424,6 +474,48 @@ class MainWindow(QMainWindow):
             del self._can_config.profile_frames[dialog.original]
             del profiles[dialog.original]
         self._populate_profiles(profile.name if profile else "")
+        self._remember_connection()
+        self._schedule_config_save()
+        self._update_interface_controls()
+
+    def _edit_can_profile(self):
+        profiles = self._can_config.can_profiles
+        frames = self._can_config.can_profile_frames
+        source = profiles.get(self.can_profile.currentData())
+        try:
+            rows = list(self._capture_tx_frames())
+        except ValueError as exc:
+            self.show_problem(str(exc))
+            return
+        dialog = CanProfileDialog(source, profiles, self._selected_bitrate(), self)
+        if not dialog.exec() or dialog.action is None:
+            return
+        profile, original = dialog.result_profile, dialog.original
+        try:
+            if dialog.action in (CREATE_FROM_CURRENT, DUPLICATE):
+                frames[profile.name] = classic_rows(rows)
+                profiles[profile.name] = profile
+            elif dialog.action == CREATE:
+                frames[profile.name] = []
+                profiles[profile.name] = profile
+            elif dialog.action == UPDATE:
+                # Rebuild both dicts so a rename keeps the profile's position in the list.
+                self._can_config.can_profiles = {
+                    (profile.name if name == original else name): (profile if name == original else value)
+                    for name, value in profiles.items()}
+                self._can_config.can_profile_frames = {
+                    (profile.name if name == original else name): value for name, value in frames.items()}
+                if self._tx_profile == ("can", original):
+                    self._tx_profile = ("can", profile.name)
+            elif dialog.action == DELETE:
+                if self._tx_profile == ("can", original):
+                    self._switch_tx_frames("")
+                del profiles[original], frames[original]
+                profile = None
+        except ValueError as exc:
+            self.show_problem(str(exc))
+            return
+        self._populate_can_profiles(profile.name if profile else "")
         self._remember_connection()
         self._schedule_config_save()
         self._update_interface_controls()
@@ -462,6 +554,10 @@ class MainWindow(QMainWindow):
         if settings != self._can_config.connection:
             self._can_config.connection = settings
             self._schedule_config_save()
+        can_profile = self.can_profile.currentData() or ""
+        if can_profile != self._can_config.can_profile:
+            self._can_config.can_profile = can_profile
+            self._schedule_config_save()
 
     def _port_url(self) -> str:
         data = self.port.currentData()
@@ -488,7 +584,7 @@ class MainWindow(QMainWindow):
         if url.startswith(URL_PREFIX):
             fd = self.interface.currentData()
             profile = self._can_config.fd_profiles.get(self.fd_profile.currentData()) if fd else None
-            worker = SocketCanConnectThread(url, profile.bitrate if profile else self.bitrate.currentData(),
+            worker = SocketCanConnectThread(url, profile.bitrate if profile else self._selected_bitrate(),
                                             fd, self, profile)
             self._socketcan_connect = worker
             self._connect_cancelled = False
@@ -503,7 +599,7 @@ class MainWindow(QMainWindow):
             dev = Device(url)
             dev.open()
             dev.add_listener(self._inbox.append)
-            dev.can_open(self.bitrate.currentData(), self.mode.currentData())
+            dev.can_open(self._selected_bitrate(), self.mode.currentData())
         except (DeviceError, OSError, ValueError) as exc:
             if dev is not None:
                 try:
@@ -545,7 +641,10 @@ class MainWindow(QMainWindow):
     def _accept_connection(self, dev: Device | SocketCanDevice) -> None:
         self.device = dev
         self.sender.device = dev
-        rate = _fmt_bitrate(self.bitrate.currentData())
+        rate = _fmt_bitrate(self._selected_bitrate())
+        can_profile = self._selected_can_profile()
+        if can_profile is not None:
+            rate += f" · {can_profile.name}"
         if isinstance(dev, SocketCanDevice):
             if dev.fd:
                 nominal = dev.profile.bitrate if dev.profile else self.bitrate.currentData()
@@ -612,10 +711,12 @@ class MainWindow(QMainWindow):
             action.setVisible(native)
         idle = self.device is None and self._socketcan_connect is None
         fd = native and self.interface.currentData()
-        if idle and not self._switch_tx_frames(self.fd_profile.currentData() if fd else ""):
+        if idle and not self._switch_tx_frames(self._selected_tx_key()):
             previous = self._can_config.connection
-            with QSignalBlocker(self.fd_profile), QSignalBlocker(self.interface), QSignalBlocker(self.port):
+            with QSignalBlocker(self.fd_profile), QSignalBlocker(self.interface), QSignalBlocker(self.port), \
+                    QSignalBlocker(self.can_profile):
                 self.fd_profile.setCurrentIndex(self.fd_profile.findData(previous.fd_profile))
+                self.can_profile.setCurrentIndex(max(0, self.can_profile.findData(self._can_config.can_profile)))
                 self.interface.setCurrentIndex(int(previous.fd))
                 if port != previous.port:
                     index = self.port.findData(previous.port)
@@ -626,11 +727,13 @@ class MainWindow(QMainWindow):
         for action in self._mode_actions:
             action.setVisible(not native)
         for action in self._rate_actions:
-            action.setVisible(not (fd and self.fd_profile.currentData()))
-        for action in (self._profile_action, self._edit_action):
-            action.setVisible(fd)
+            action.setVisible(not (self.fd_profile.currentData() if fd else self.can_profile.currentData()))
+        self._profile_action.setVisible(fd)
+        self._can_profile_action.setVisible(not fd)
+        self._edit_action.setVisible(True)
         self.fd_profile.setToolTip(self.fd_profile.currentText())
         self.fd_profile.setEnabled(idle)
+        self.can_profile.setEnabled(idle)
         self.profile_btn.setEnabled(idle)
         self.mode.setEnabled(idle and not native)
         self.interface.setEnabled(idle)

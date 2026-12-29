@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile, QStandardPaths
 
-from ..fd_profile import FDProfile
+from ..fd_profile import CanProfile, FDProfile
 from ..protocol import CAN_BITRATES
 from ..socketcan import FD_LENGTHS
 
@@ -80,6 +80,17 @@ class TxDefinition:
             raise ValueError("Payload length does not match a valid DLC")
 
 
+CLASSIC_LENGTHS = range(9)
+
+
+def classic_rows(rows: list[TxDefinition]) -> list[TxDefinition]:
+    """Rows of a classic CAN profile: the USB adapter sends at most 8 data bytes."""
+    for number, row in enumerate(rows, 1):
+        if row.dlc not in CLASSIC_LENGTHS:
+            raise ValueError(f"Transmit row {number}: classic CAN frames carry at most 8 data bytes")
+    return rows
+
+
 @dataclass(frozen=True)
 class ConnectionSettings:
     port: str = ""
@@ -102,6 +113,10 @@ class CanConfig:
         self.tx_frames: list[TxDefinition] = []
         self.fd_profiles: dict[str, FDProfile] = {}
         self.profile_frames: dict[str, list[TxDefinition]] = {}
+        # Classic CAN profiles live in their own optional keys, so older versions keep loading the file.
+        self.can_profiles: dict[str, CanProfile] = {}
+        self.can_profile_frames: dict[str, list[TxDefinition]] = {}
+        self.can_profile = ""
         self.connection = ConnectionSettings()
         self.theme = DEFAULT_THEME
         self.discovery_masked = True
@@ -153,6 +168,29 @@ class CanConfig:
             if connection.fd_profile != "VAG TSG3 · 85E 959 593 E":
                 raise ValueError("Unknown FD profile")
             connection = ConnectionSettings(connection.port, connection.fd, connection.bitrate)
+        can_profiles = {}
+        rows = raw.get("can_profiles", [])
+        if not isinstance(rows, list):
+            raise ValueError("Invalid CAN profile list")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid CAN profile")
+            profile = CanProfile(**row)
+            if profile.name in can_profiles:
+                raise ValueError("Duplicate CAN profile")
+            can_profiles[profile.name] = profile
+        saved_frames = raw.get("can_profile_frames", {})
+        if not isinstance(saved_frames, dict) or saved_frames.keys() - can_profiles.keys():
+            raise ValueError("Invalid CAN profile frame list")
+        can_profile_frames = {}
+        for profile_name in can_profiles:
+            rows = saved_frames.get(profile_name, [])
+            if not isinstance(rows, list):
+                raise ValueError("Invalid CAN profile frames")
+            can_profile_frames[profile_name] = classic_rows([TxDefinition(**row) for row in rows])
+        selected = raw.get("can_profile", "")
+        if not isinstance(selected, str):
+            raise ValueError("Invalid CAN profile selection")
         descriptions = {}
         for entry in entries:
             fields = dict(entry)
@@ -171,6 +209,9 @@ class CanConfig:
         self.tx_frames = frames
         self.fd_profiles = profiles
         self.profile_frames = profile_frames
+        self.can_profiles = can_profiles
+        self.can_profile_frames = can_profile_frames
+        self.can_profile = selected if selected in can_profiles else ""
         self.connection = connection
         self.descriptions.update(descriptions)
         # ID-only entries lack the information needed to identify a message.
@@ -188,6 +229,12 @@ class CanConfig:
                 name: [asdict(row) for row in self.profile_frames.get(name, tx_frames)]
                 for name in self.fd_profiles
             },
+            "can_profiles": [asdict(p) for p in self.can_profiles.values()],
+            "can_profile_frames": {
+                name: [asdict(row) for row in classic_rows(self.can_profile_frames.get(name, []))]
+                for name in self.can_profiles
+            },
+            "can_profile": self.can_profile if self.can_profile in self.can_profiles else "",
             "theme": self.theme,
             "discovery_masked": self.discovery_masked,
             "tx_frames": [asdict(row) for row in tx_frames],

@@ -23,7 +23,7 @@ from ..socketcan import CanFdFrame
 from .did_library import (DiagnosticAddress, add_to_library, confirmed_did, library_dids, read_candump,
                           save_library)
 from .did_library_view import DidLibraryDialog
-from .isotp_socket import IsoTpReceiver, IsoTpSocket, MAX_PDU
+from .isotp_socket import FLOW_CONTROL, IsoTpReceiver, IsoTpSocket, MAX_PDU, adapter_frame, single_frame
 from .theme import mono_font
 from .trace import ASCII_TRANSLATION, format_decimal
 
@@ -504,7 +504,7 @@ class DiscoveryPanel(QWidget):
         read = ManualRead(tx_id, rx_id, extended, frame_type, request,
                           now + self.timeout.value() / 1000, now + 60,
                           Event(), IsoTpReceiver())
-        frame = read.frame(bytes((len(request),)) + request)
+        frame = read.frame(single_frame(request, frame_type is CanFdFrame))
         details = f"TX {tx_id:X} → RX {rx_id:X} · UDS {request.hex(' ').upper()}"
         if self._can_read is not None and not self._can_read(frame):
             self._finish_manual(f"{details} · CAN unavailable or cyclic TX is active")
@@ -773,8 +773,10 @@ class DiscoveryPanel(QWidget):
             if (tx or frame.remote or frame.id != read.rx_id or frame.extended != read.extended
                     or type(frame) is not read.frame_type or not frame.data):
                 continue
-            read.saw_rx = True
             kind = frame.data[0] >> 4
+            if kind not in (0, 1, 2):
+                continue
+            read.saw_rx = True
             if kind == 1:
                 if len(frame.data) < 2:
                     continue
@@ -795,7 +797,7 @@ class DiscoveryPanel(QWidget):
                 self._finish_manual(f"{self._send_message} · ISO-TP error: {exc}")
                 return
             if kind == 1:
-                flow = read.frame(b"\x30\x00\x05")
+                flow = read.frame(adapter_frame(FLOW_CONTROL, read.frame_type is CanFdFrame))
                 if self._submit is None or not self._submit(flow, read.cancelled):
                     self._finish_manual(f"{self._send_message} · could not send ISO-TP flow control")
                     return

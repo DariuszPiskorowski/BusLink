@@ -211,11 +211,11 @@ def test_sweep_over_usb_adapter_frames(app, tmp_path):
     panel.sweep_to.setText("11")
     panel._ask_sweep_library = lambda: library
     panel.sweep_button.click()
-    assert sent[-1].data == bytes.fromhex("03 22 00 10")
+    assert sent[-1].data == bytes.fromhex("03 22 00 10 AA AA AA AA")
     panel.observe([(CanFrame(0x7AE, bytes.fromhex("03 7F 22 31")), False)])
-    assert sent[-1].data == bytes.fromhex("03 22 00 11")
+    assert sent[-1].data == bytes.fromhex("03 22 00 11 AA AA AA AA")
     panel.observe([(CanFrame(0x7AE, bytes.fromhex("10 09 62 00 11 01 02 03")), False)])
-    assert sent[-1].data == bytes.fromhex("30 00 05")
+    assert sent[-1].data == bytes.fromhex("30 00 05 AA AA AA AA AA")
     panel.observe([(CanFrame(0x7AE, bytes.fromhex("21 04 05 06")), False)])
     assert panel._sweep is None
     assert library_dids(library, DiagnosticAddress("sim", 0x744, 0x7AE, False)) == {0x0011}

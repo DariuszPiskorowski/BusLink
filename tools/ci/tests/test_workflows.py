@@ -177,6 +177,30 @@ class WorkflowPolicyTest(unittest.TestCase):
                 call = triggers(self.docs[name])["workflow_call"]
                 self.assertIn("ref", call["inputs"])
 
+    def test_host_job_names_match_protected_main_checks(self):
+        """Branch protection on main requires these check names; runner labels must not leak in."""
+        job = self.docs["ci-host.yml"]["jobs"]["test"]
+        name, matrix = job["name"], job["strategy"]["matrix"]
+        pairs = re.findall(r"matrix\.os == '([^']+)' && '([^']+)'", name)
+        fallback = re.search(r"\|\| '([^']+)' \}\}", name).group(1)
+        self.assertTrue(name.endswith(" py${{ matrix.python }}"), name)
+
+        def label(os_name, python):
+            return f"{dict(pairs).get(os_name, fallback)} py{python}"
+
+        routes = dict(re.findall(r"== '([^']+)' && '(\[[^]]+\])'", matrix["os"]))
+        default = re.findall(r"'(\[[^]]+\])'\) \}\}", matrix["os"])[-1]
+        excluded = {(e["os"], e["python"]) for e in matrix["exclude"]}
+
+        def names(os_list):
+            return {label(o, py) for o in yaml.safe_load(os_list) for py in matrix["python"]
+                    if (o, py) not in excluded}
+
+        required = {"ubuntu x64 py3.10", "ubuntu x64 py3.13", "windows x64 py3.13", "windows arm64 py3.13"}
+        self.assertEqual(names(default), required)
+        self.assertEqual(names(routes["develop/linux"]), {"ubuntu x64 py3.10", "ubuntu x64 py3.13"})
+        self.assertEqual(names(routes["develop/windows"]), {"windows x64 py3.13", "windows arm64 py3.13"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,18 @@ Discovery always uses one *physical* address pair: the CAN ID that the tester
 sends requests on and the CAN ID that the ECU answers on. The functional
 broadcast IDs (`7DF`, `18DB....`) are refused for active reads.
 
+Discovery works with SocketCAN and with the USB adapter (classic CAN, up to 8
+data bytes). On Linux SocketCAN the kernel ISO-TP socket segments the traffic.
+With the USB adapter BusLink runs ISO-TP itself on the normal transmit path:
+requests and flow control frames are padded to 8 bytes with `AA` (the same
+frames SocketCAN sends), segmented answers get one flow control frame
+(`30 00 05`, no further flow control) and are reassembled with sequence-number
+checks. A wrong sequence number ends the read as an *ISO-TP error*; **Stop**
+cancels queued frames. Only the read-only services `22`, `19 02` and
+TesterPresent are ever sent; Discovery never writes to or programs an ECU.
+The simulator (`sim://`) contains an invented UDS ECU on `7E0`/`7E8` for trying
+this without a bus.
+
 ### Step by step: sweep all DIDs of an ECU
 
 1. Select the CAN interface in **Port**, set the **Bit rate** and click
@@ -175,6 +187,21 @@ Use **Interface** to select CAN or CAN FD. Choose a nominal **Bit rate** or
 a named FD profile and click **Connect**. **Interface connected** turns green after
 the link checks and socket bind succeed. The application periodically rechecks
 the link and disconnects on link loss or bus-off.
+
+### Classic CAN profiles (USB adapter)
+
+With the USB adapter (and SocketCAN in **CAN** mode) the profile list next to
+**Bit rate** selects a named classic CAN profile. Each profile has its own bit
+rate and its own **Transmit** table (IDs, payload, cycle interval and
+description). **No profile** uses the toolbar bit rate and the default table.
+
+Open **Profiles…** to create a profile (empty, or from the current TX frames),
+or, with a profile selected, to save a new name or bit rate, duplicate it with
+its TX frames or delete it. Classic profiles accept at most 8 data bytes per
+frame. Switching profiles never starts cyclic transmission: rows saved as
+cyclic stay unchecked until you check them in the current session. Classic
+profiles are stored in `can.json` next to the FD profiles; existing files and
+FD profiles load unchanged.
 
 ### CAN FD profiles
 

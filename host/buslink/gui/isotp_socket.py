@@ -9,6 +9,29 @@ CAN_ISOTP_TX_PADDING = 0x004
 CAN_EFF_FLAG = 0x80000000
 TX_PADDING = 0xAA
 MAX_PDU = 1_048_576
+CLASSIC_DATA_LENGTH = 8
+# ContinueToSend, block size 0 (no further flow control), STmin 5 ms.
+FLOW_CONTROL = bytes((0x30, 0x00, 0x05))
+
+
+def adapter_frame(data: bytes, fd: bool) -> bytes:
+    """Wire data of one ISO-TP frame sent through the adapter's own CAN frame path.
+
+    Classic CAN frames are padded to 8 bytes with the same byte the Linux ISO-TP socket uses,
+    so a USB adapter and SocketCAN put identical frames on the bus.
+    """
+    if fd:
+        return bytes(data)
+    if len(data) > CLASSIC_DATA_LENGTH:
+        raise ValueError("Classic CAN frames carry at most 8 data bytes")
+    return bytes(data).ljust(CLASSIC_DATA_LENGTH, bytes((TX_PADDING,)))
+
+
+def single_frame(request: bytes, fd: bool) -> bytes:
+    """ISO-TP single frame for a short diagnostic request (no segmentation is ever needed)."""
+    if not 0 < len(request) <= 7:
+        raise ValueError("Diagnostic request must be 1 to 7 bytes")
+    return adapter_frame(bytes((len(request),)) + request, fd)
 
 
 class IsoTpSocket:

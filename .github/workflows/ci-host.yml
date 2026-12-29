@@ -40,7 +40,10 @@ jobs:
         run: python -m unittest discover -s tools/ci/tests -v
 
   test:
-    name: ${{ matrix.os }} ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }} py${{ matrix.python }}
+    # Branch protection on main requires these exact check names; keep them stable.
+    name: >-
+      ${{ matrix.os == 'windows-11-arm' && 'windows arm64' ||
+      matrix.os == 'windows-2025' && 'windows x64' || 'ubuntu x64' }} py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:

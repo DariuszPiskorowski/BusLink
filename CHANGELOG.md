@@ -9,6 +9,15 @@ published until a release has been made from it (see `docs/ci.md`).
 
 ### Added
 
+- Classic CAN profiles for the USB adapter (and SocketCAN in CAN mode): named profiles with
+  their own bit rate and transmit table, created empty or from the current frames, edited,
+  duplicated and deleted in **Profiles…**; stored in optional `can.json` keys so existing
+  files and CAN FD profiles load unchanged. Switching never starts cyclic transmission.
+- Discovery over the USB adapter: read-only UDS reads, DTC reads and DID sweeps run ISO-TP in
+  software on the normal frame path (8-byte `AA` padding as on SocketCAN, flow control for
+  segmented answers, sequence checks, timeouts and cancellation). The simulator has an
+  invented read-only UDS ECU on `7E0`/`7E8`. Firmware and the USB protocol are unchanged.
+
 - Discovery: DID sweep (`0x22` over a DID range) that stores every positive answer with its data
   in a DID library, adds to an existing library or creates a new one, and can refresh the values
   of known DIDs; a library window to view values, edit descriptions and export the library as

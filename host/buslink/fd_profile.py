@@ -1,4 +1,8 @@
-"""Named SocketCAN FD settings, independent of the selected channel."""
+"""Named CAN settings, independent of the selected channel.
+
+FDProfile holds SocketCAN CAN FD timing. CanProfile is the classic CAN counterpart used by the
+USB adapter (and SocketCAN in CAN mode): a bit rate with its own transmit list.
+"""
 from dataclasses import dataclass
 
 from .protocol import CAN_BITRATES
@@ -28,6 +32,23 @@ class Timing:
         return all(actual.get(k) == v for k, v in vars(self).items())
 
 
+def validate_profile_name(name) -> None:
+    if not isinstance(name, str) or not name.strip() or len(name) > 60:
+        raise ValueError("Enter a profile name (1–60 characters)")
+    name.encode("utf-8")
+
+
+@dataclass(frozen=True)
+class CanProfile:
+    name: str
+    bitrate: int
+
+    def __post_init__(self):
+        validate_profile_name(self.name)
+        if type(self.bitrate) is not int or self.bitrate not in CAN_BITRATES:
+            raise ValueError("Select a supported CAN bit rate")
+
+
 @dataclass(frozen=True)
 class FDProfile:
     name: str
@@ -37,9 +58,7 @@ class FDProfile:
     data: Timing | None = None
 
     def __post_init__(self):
-        if not isinstance(self.name, str) or not self.name.strip() or len(self.name) > 60:
-            raise ValueError("Enter a profile name (1–60 characters)")
-        self.name.encode("utf-8")
+        validate_profile_name(self.name)
         if (type(self.bitrate) is not int or self.bitrate not in CAN_BITRATES
                 or type(self.data_bitrate) is not int or not self.bitrate <= self.data_bitrate <= 8_000_000):
             raise ValueError("Data rate must be between the nominal rate and 8 Mbit/s")
