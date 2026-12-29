@@ -105,6 +105,11 @@ class Device:
         self.close()
 
     @property
+    def connected(self) -> bool:
+        """False once the reader has stopped: closed, or the port failed (adapter unplugged)."""
+        return self._running
+
+    @property
     def decode_errors(self) -> int:
         return self._decoder.errors
 

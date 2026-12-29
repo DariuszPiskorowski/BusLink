@@ -107,9 +107,11 @@ class ConnectionSettings:
 
 class CanConfig:
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path if path is not None else (
-            Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppConfigLocation))
-            / "can.json")
+        if path is None:
+            # An empty location means none is available; never fall back to the working folder.
+            base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppConfigLocation)
+            path = Path(base) / "can.json" if base else None
+        self.path: Path | None = path
         self.tx_frames: list[TxDefinition] = []
         self.fd_profiles: dict[str, FDProfile] = {}
         self.profile_frames: dict[str, list[TxDefinition]] = {}
@@ -125,7 +127,8 @@ class CanConfig:
         self.needs_migration = False
         self.load_error = ""
         try:
-            self._load()
+            if self.path is not None:
+                self._load()
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
@@ -221,6 +224,8 @@ class CanConfig:
     def save(self, tx_frames: list[TxDefinition]) -> None:
         if self.load_error:
             raise ValueError(self.load_error)
+        if self.path is None:
+            raise OSError("no configuration folder is available; changes last until BusLink closes")
         raw = {
             "version": SCHEMA_VERSION,
             "connection": asdict(self.connection),

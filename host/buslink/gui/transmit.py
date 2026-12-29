@@ -56,7 +56,11 @@ class SenderThread(QThread):
 
 COL_ACTIVE, COL_ID, COL_EXT, COL_RTR, COL_DATA, COL_CYCLE, COL_SENT, COL_SEND, COL_DESCRIPTION = range(9)
 HEADERS = ("Cyclic", "ID (hex)", "Ext", "RTR", "Data (hex)", "Cycle [ms]", "Sent", "", "Description")
+# The check box is the runtime state: armed rows are sent in this connection only. The saved
+# preference ("cyclic" in the configuration) lives in this role. Disarming a row without editing
+# its preference keeps the preference.
 CYCLIC_PREFERENCE_ROLE = Qt.ItemDataRole.UserRole
+SAVED_CYCLIC_TIP = "Saved as cyclic. Check to start sending in this connection."
 
 
 class TransmitPanel(QWidget):
@@ -83,8 +87,11 @@ class TransmitPanel(QWidget):
         stop_all = QPushButton("Stop all cyclic")
         stop_all.clicked.connect(self.stop_all)
 
+        clear_preference = QPushButton("Clear saved cyclic for selected")
+        clear_preference.clicked.connect(self.clear_selected_cyclic_preferences)
+
         buttons = QHBoxLayout()
-        for b in (add, remove, stop_all):
+        for b in (add, remove, stop_all, clear_preference):
             buttons.addWidget(b)
         buttons.addStretch(1)
 
@@ -98,8 +105,20 @@ class TransmitPanel(QWidget):
         self._timer.setInterval(2)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
-        self.enabled_for_sending = False
+        self._enabled_for_sending = False
         self.fd = False
+
+    @property
+    def enabled_for_sending(self) -> bool:
+        return self._enabled_for_sending
+
+    @enabled_for_sending.setter
+    def enabled_for_sending(self, enabled: bool) -> None:
+        # Connect, disconnect, link loss and reconnect all start a new session: nothing that was
+        # armed before is sent again until the user checks it in the new connection.
+        if enabled != self._enabled_for_sending:
+            self._enabled_for_sending = enabled
+            self.disarm_all()
 
     # ------------------------------------------------------------ rows
 
@@ -117,7 +136,7 @@ class TransmitPanel(QWidget):
                 if col == COL_ACTIVE:
                     item.setData(CYCLIC_PREFERENCE_ROLE, cyclic)
                     if cyclic:
-                        item.setToolTip("Saved as cyclic. Check to start sending in this session.")
+                        item.setToolTip(SAVED_CYCLIC_TIP)
                 self.table.setItem(r, col, item)
             self.table.setItem(r, COL_ID, QTableWidgetItem(can_id))
             self.table.setItem(r, COL_DATA, QTableWidgetItem(data))
@@ -142,10 +161,16 @@ class TransmitPanel(QWidget):
         if item.column() == COL_SENT:
             return
         if item.column() == COL_ACTIVE:
+            # Only a user's click reaches this point; programmatic disarming blocks the signal.
             enabled = item.checkState() == Qt.CheckState.Checked
             with QSignalBlocker(self.table):
                 item.setData(CYCLIC_PREFERENCE_ROLE, enabled)
-                item.setToolTip("")
+                if enabled and not self._enabled_for_sending:
+                    # Not connected: store the preference, but arm nothing for a later connection.
+                    item.setCheckState(Qt.CheckState.Unchecked)
+                    item.setToolTip(SAVED_CYCLIC_TIP)
+                else:
+                    item.setToolTip("")
         self.definitions_changed.emit()
 
     def definitions(self) -> list[TxDefinition]:
@@ -175,17 +200,37 @@ class TransmitPanel(QWidget):
         self._due.clear()
 
     def stop_all(self) -> None:
+        """Stop every cyclic row now; saved cyclic preferences (and profiles) stay as they are."""
+        self.disarm_all()
+
+    def clear_selected_cyclic_preferences(self) -> None:
+        rows = {index.row() for index in self.table.selectedIndexes()}
         changed = False
-        with QSignalBlocker(self.table):
-            for r in range(self.table.rowCount()):
-                item = self.table.item(r, COL_ACTIVE)
-                if item.data(CYCLIC_PREFERENCE_ROLE):
-                    item.setCheckState(Qt.CheckState.Unchecked)
+        for row in rows:
+            self._disarm(row)
+            item = self.table.item(row, COL_ACTIVE)
+            if item.data(CYCLIC_PREFERENCE_ROLE):
+                with QSignalBlocker(self.table):
                     item.setData(CYCLIC_PREFERENCE_ROLE, False)
                     item.setToolTip("")
-                    changed = True
+                changed = True
         if changed:
             self.definitions_changed.emit()
+
+    def disarm_all(self) -> None:
+        for r in range(self.table.rowCount()):
+            self._disarm(r)
+        self._due.clear()
+
+    def _disarm(self, r: int) -> None:
+        item = self.table.item(r, COL_ACTIVE)
+        if item is None or item.checkState() != Qt.CheckState.Checked:
+            return
+        with QSignalBlocker(self.table):
+            item.setCheckState(Qt.CheckState.Unchecked)
+            if item.data(CYCLIC_PREFERENCE_ROLE):
+                item.setToolTip(SAVED_CYCLIC_TIP)
+        self._due.pop(r, None)
 
     def _frame_values(self, r: int) -> tuple[int, bytes, bool, bool]:
         can_id = int(self.table.item(r, COL_ID).text().strip() or "0", 16)
@@ -223,7 +268,7 @@ class TransmitPanel(QWidget):
             frame = self.frame_at(r)
         except ValueError as exc:
             self.problem.emit(f"row {r + 1}: {exc}")
-            self.table.item(r, COL_ACTIVE).setCheckState(Qt.CheckState.Unchecked)
+            self._disarm(r)
             return
         self.send_frame.emit(frame)
         sent = self.table.item(r, COL_SENT)

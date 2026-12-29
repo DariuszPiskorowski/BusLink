@@ -338,6 +338,32 @@ def test_usb_sweep_writes_only_positive_answers_to_library(app, window, tmp_path
 
 
 @needs_qt
+def test_usb_sweep_keeps_pending_did_when_the_ui_pump_is_starved(app, window, tmp_path):
+    # ARM64 lost DID 0101 (NRC 78, then the value) in a sweep. Freeze the window's own pump so
+    # that only the 5 ms sweep timer runs: answers must still be read before P2 can expire.
+    from buslink.gui.did_library import DiagnosticAddress, library_dids
+    from buslink.gui.discovery import SWEEP_MODE
+    panel = window.discovery
+    library = tmp_path / "pending.json"
+    panel.mode.setCurrentIndex(SWEEP_MODE)
+    panel.request_id.setText("7E0")
+    panel.response_id.setText("7E8")
+    panel.sweep_from.setText(f"{SIM_PENDING_DID:04X}")
+    panel.sweep_to.setText(f"{SIM_PENDING_DID:04X}")
+    panel.timeout.setValue(50)
+    panel._ask_sweep_library = lambda: library
+    window._ui_timer.stop()
+    try:
+        panel.sweep_button.click()
+        assert _wait(app, lambda: panel._sweep is None, 5), _diagnose(window)
+    finally:
+        window._ui_timer.start()
+    assert panel.message.text().startswith("Sweep finished"), panel.message.text()
+    assert panel.timeouts == 0
+    assert library_dids(library, DiagnosticAddress(SIM_URL, 0x7E0, 0x7E8, False)) == {SIM_PENDING_DID}
+
+
+@needs_qt
 def test_sequence_error_and_cancellation_on_adapter_path(app):
     from buslink.gui.discovery import DiscoveryPanel
     sent = []
