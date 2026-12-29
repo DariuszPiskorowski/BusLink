@@ -201,6 +201,20 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertEqual(names(routes["develop/linux"]), {"ubuntu x64 py3.10", "ubuntu x64 py3.13"})
         self.assertEqual(names(routes["develop/windows"]), {"windows x64 py3.13", "windows arm64 py3.13"})
 
+    def test_arm64_repeats_usb_uds_tests_in_fresh_processes_before_full_pytest(self):
+        steps = self.docs["ci-host.yml"]["jobs"]["test"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        repeat = next(i for i, name in enumerate(names) if name.startswith("Repeat USB UDS"))
+        step = steps[repeat]
+        self.assertEqual(step["if"], "matrix.os == 'windows-11-arm'")
+        self.assertEqual((step["shell"], step["working-directory"]), ("python", "host"))
+        run = step["run"]
+        self.assertIn("range(1, 11)", run)
+        self.assertIn('"tests/test_usb_uds_sim.py"], check=True)', run)  # first failure stops the job
+        self.assertNotRegex(run, r"rerun|reruns|retry|-k |skip")
+        self.assertLess(repeat, names.index("pytest"))  # the full regression still follows
+        self.assertNotIn("if", steps[names.index("pytest")])
+
 
 if __name__ == "__main__":
     unittest.main()

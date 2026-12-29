@@ -3,6 +3,7 @@ through the real Device, SenderThread and simulator. No physical bus is involved
 import json
 import os
 import time
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -96,15 +97,44 @@ def window(app, tmp_path):
 
 
 def _wait(app, condition, timeout=3.0):
-    end = time.monotonic() + timeout
-    while not condition() and time.monotonic() < end:
-        app.processEvents()
-        time.sleep(0.005)
-    app.processEvents()
+    """Wait in Qt's dispatcher so the production window timer still delivers events."""
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    if condition():
+        return True
+    loop = QEventLoop(app)
+    poll = QTimer(loop)
+    deadline = QTimer(loop)
+    deadline.setSingleShot(True)
+
+    def check_condition():
+        if condition():
+            loop.quit()
+
+    poll.timeout.connect(check_condition)
+    deadline.timeout.connect(loop.quit)
+    poll.start(10)
+    deadline.start(round(timeout * 1000))
+    loop.exec()
+    poll.stop()
+    deadline.stop()
+    loop.setParent(None)
     return condition()
 
 
-def _read(app, panel, sid, parameter, request_id="7E0", response_id="7E8"):
+def _queued_uds_frames(window, request_id, response_id):
+    return [(type(msg).__name__, msg.frame.data.hex(" ")) for msg in tuple(window._inbox)
+            if (type(msg) is p.CanRx and msg.frame.id == response_id)
+            or (type(msg) is p.CanTxDone and msg.frame.id == request_id)]
+
+
+def _diagnose(window, request_id=UDS_REQUEST_ID, response_id=UDS_RESPONSE_ID) -> str:
+    return (f"{window.discovery.message.text()} | sender queue {window.sender._queue.qsize()}"
+            f" | matching queued events {_queued_uds_frames(window, request_id, response_id)}")
+
+
+def _read(app, window, sid, parameter, request_id="7E0", response_id="7E8"):
+    panel = window.discovery
     panel.mode.setCurrentIndex(2)
     panel.request_id.setText(request_id)
     panel.response_id.setText(response_id)
@@ -113,7 +143,8 @@ def _read(app, panel, sid, parameter, request_id="7E0", response_id="7E8"):
     panel.parameter.setText(parameter)
     rows = len(panel.model.rows)
     panel.read_button.click()
-    assert _wait(app, lambda: panel._manual is None and len(panel.model.rows) > rows), panel.message.text()
+    assert _wait(app, lambda: panel._manual is None and len(panel.model.rows) > rows), (
+        _diagnose(window, int(request_id, 16), int(response_id, 16)))
     return panel.model.rows[-1]
 
 
@@ -121,20 +152,20 @@ def _read(app, panel, sid, parameter, request_id="7E0", response_id="7E8"):
 def test_usb_multiframe_read_dtc_and_pending_through_the_gui(app, window):
     panel = window.discovery
     assert panel.read_button.isEnabled()  # USB classic CAN in Normal mode may read
-    row = _read(app, panel, "22", "F190")
+    row = _read(app, window, "22", "F190")
     assert row.status == "Positive"
     assert row.response == b"\x62\xF1\x90" + SIM_DIDS[0xF190]
     assert row.raw_tx == (single_frame(b"\x22\xF1\x90", False), PADDED_FC)
     assert [frame[0] for frame in row.raw_rx] == [0x10, 0x21, 0x22]
-    row = _read(app, panel, "22", "0200")  # 123-byte answer, sequence number wraps after 15
+    row = _read(app, window, "22", "0200")  # 123-byte answer, sequence number wraps after 15
     assert row.status == "Positive" and row.response[3:] == SIM_DIDS[0x0200]
     assert [frame[0] for frame in row.raw_rx][15:18] == [0x2F, 0x20, 0x21]
-    row = _read(app, panel, "19", "FF")
+    row = _read(app, window, "19", "FF")
     assert row.status == "Positive" and "C12345 (09), 010203 (08)" in row.description
-    row = _read(app, panel, "22", f"{SIM_PENDING_DID:04X}")
+    row = _read(app, window, "22", f"{SIM_PENDING_DID:04X}")
     assert row.status == "Positive" and row.response == b"\x62\x01\x01\x5A"
     assert panel.model.rows[-2].status == "NRC 78"
-    row = _read(app, panel, "22", "1234")
+    row = _read(app, window, "22", "1234")
     assert row.status == "NRC 31"
     # Discovery observes frames; the trace still receives every one of them, unrelated ECUs included.
     trace_ids = {window.trace.index(r, 2).data() for r in range(window.trace.rowCount())}
@@ -146,12 +177,119 @@ def test_usb_multiframe_read_dtc_and_pending_through_the_gui(app, window):
 def test_usb_timeout_and_listen_only_gating(app, window):
     panel = window.discovery
     panel.timeout.setValue(100)
-    row = _read(app, panel, "22", "F190", request_id="7E1", response_id="7E9")
+    row = _read(app, window, "22", "F190", request_id="7E1", response_id="7E9")
     assert row.status == "Timeout" and row.description == "no response from ECU"
     window.disconnect_device()
     window.mode.setCurrentIndex(window.mode.findData(p.CanMode.LISTEN_ONLY))
     window.connect_device()
     assert not panel.read_button.isEnabled()
+
+
+def _start_read(panel, parameter, timeout_ms):
+    panel.mode.setCurrentIndex(2)
+    panel.request_id.setText("7E0")
+    panel.response_id.setText("7E8")
+    panel.extended.setChecked(False)
+    panel.sid.setText("22")
+    panel.parameter.setText(parameter)
+    panel.timeout.setValue(timeout_ms)
+    rows = len(panel.model.rows)
+    panel.read_button.click()
+    return lambda: panel._manual is None and len(panel.model.rows) > rows
+
+
+@needs_qt
+def test_starved_ui_pump_reproduces_awaiting_response_although_the_request_was_sent(app, window):
+    panel = window.discovery
+    request = single_frame(b"\x22\xF1\x90", False)
+    first = bytes((0x10, 3 + len(SIM_DIDS[0xF190]))) + b"\x62\xF1\x90" + SIM_DIDS[0xF190][:3]
+    window._ui_timer.stop()
+    try:
+        done = _start_read(panel, "F190", 100)
+        deadline = panel._manual.deadline
+
+        def response_is_waiting_past_p2():
+            queued = _queued_uds_frames(window, UDS_REQUEST_ID, UDS_RESPONSE_ID)
+            return (time.monotonic() >= deadline and ("CanTxDone", request.hex(" ")) in queued
+                    and ("CanRx", first.hex(" ")) in queued)
+
+        assert _wait(app, response_is_waiting_past_p2), _diagnose(window)
+        assert not done()
+        assert panel.message.text().endswith("queued for CAN adapter · awaiting response")
+        window._drain()  # Deliberately recover the frozen consumer only in this reproduction.
+    finally:
+        window._ui_timer.start()
+    assert _wait(app, done), _diagnose(window)
+    assert panel.model.rows[-1].status == "Positive"
+    assert panel.model.rows[-1].raw_tx == (request, PADDED_FC)
+
+
+@needs_qt
+def test_transport_delays_end_in_a_result_never_in_a_pending_read(app, window):
+    panel = window.discovery
+    device = window.device
+    entered, release, sent = Event(), Event(), Event()
+    send = device.send
+
+    def gated_send(frame):
+        entered.set()
+        if release.wait(3):
+            try:
+                send(frame)
+            finally:
+                sent.set()
+
+    with patch.object(device, "send", side_effect=gated_send):
+        try:
+            done = _start_read(panel, "F190", 100)
+            assert _wait(app, entered.is_set), _diagnose(window)
+            assert _wait(app, done), _diagnose(window)
+            assert (panel.model.rows[-1].status, panel.model.rows[-1].description) == (
+                "Timeout", "no response from ECU")
+            release.set()
+            assert _wait(app, sent.is_set), _diagnose(window)
+        finally:
+            release.set()
+
+    # A new read with another DID must finish even if the previous reply arrives late.
+    row = _read(app, window, "22", "0200")
+    assert row.status == "Positive" and row.response == b"\x62\x02\x00" + SIM_DIDS[0x0200]
+    assert row.raw_tx == (single_frame(b"\x22\x02\x00", False), PADDED_FC)
+
+
+@needs_qt
+def test_pending_simulator_acks_do_not_block_gui_dispatch(app, window):
+    panel = window.discovery
+    sim = window.device._transport.device
+    send = sim._send
+    gates = [(Event(), Event()), (Event(), Event())]
+    acknowledgements = iter(gates)
+
+    def gated_ack(seq, message):
+        if type(message) is p.Ack:
+            gate = next(acknowledgements, None)
+            if gate is not None:
+                entered, release = gate
+                entered.set()
+                if not release.wait(3):
+                    return
+        send(seq, message)
+
+    with patch.object(sim, "_send", side_effect=gated_ack):
+        try:
+            done = _start_read(panel, "F190", 1000)
+            for entered, release in gates:
+                assert _wait(app, entered.is_set), _diagnose(window)
+                assert not done()
+                release.set()
+            assert _wait(app, done), _diagnose(window)
+        finally:
+            for _, release in gates:
+                release.set()
+
+    row = panel.model.rows[-1]
+    assert row.status == "Positive" and row.response == b"\x62\xF1\x90" + SIM_DIDS[0xF190]
+    assert row.raw_tx == (single_frame(b"\x22\xF1\x90", False), PADDED_FC)
 
 
 @needs_qt
@@ -167,7 +305,7 @@ def test_usb_sweep_writes_only_positive_answers_to_library(app, window, tmp_path
     panel.sweep_to.setText("0101")
     panel._ask_sweep_library = lambda: library
     panel.sweep_button.click()
-    assert _wait(app, lambda: panel._sweep is None, 5), panel.message.text()
+    assert _wait(app, lambda: panel._sweep is None, 5), _diagnose(window)
     assert panel.message.text().startswith("Sweep finished")
     dids = library_dids(library, DiagnosticAddress(SIM_URL, 0x7E0, 0x7E8, False))
     assert sorted(dids) == [0x0100, SIM_PENDING_DID]

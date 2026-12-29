@@ -86,6 +86,17 @@ jobs:
           path = os.path.abspath(buslink.__file__)
           print(path)
           assert "site-packages" in path, "buslink was imported from the source tree"
+      - name: Repeat USB UDS Discovery tests in 10 fresh processes (ARM64)
+        # PR #5 flaked here once. Each run must pass; the first failure fails the job.
+        if: matrix.os == 'windows-11-arm'
+        working-directory: host
+        shell: python
+        run: |
+          import subprocess, sys
+          for run in range(1, 11):
+              print(f"repeat {run}/10", flush=True)
+              subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-v",
+                              "tests/test_usb_uds_sim.py"], check=True)
       - name: pytest
         working-directory: host
         run: pytest -p no:cacheprovider -v
