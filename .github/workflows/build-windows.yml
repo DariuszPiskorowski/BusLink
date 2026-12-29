@@ -6,9 +6,9 @@ name: build-windows
 #   x64   onefile -> BusLink-Portable-x64.exe     (windows-2025)
 # and verifies interpreter/bootloader/PE architecture, bundled files and a real GUI start.
 #
-# POLICY: the binaries are NOT uploaded (not as Actions artifacts, not to releases) until
+# POLICY: this ordinary CI never uploads binaries for public distribution until
 # LGPL-compliant bundles have been approved (docs/ci.md, "Windows binaries policy").
-# Only validation metadata (hashes, PE machines, file manifests) leaves the runner, and
+# Only validation metadata (hashes, PE machines, file manifests) leaves this runner, and
 # tools/ci/check_upload_policy.py enforces that before the upload step.
 
 on:

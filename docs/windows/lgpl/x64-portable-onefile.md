@@ -12,7 +12,8 @@ No compliance is claimed for it on that basis.
 
 Embedded LGPL files: the same set as [x64-onedir.md](x64-onedir.md) (Qt6Core/Gui/Widgets DLLs,
 QtCore/QtGui/QtWidgets `.pyd`, `pyside6.abi3.dll`, `Shiboken.pyd`, `shiboken6.abi3.dll`, plugins);
-the exact list is the `archive_entries` of the CI validation metadata for the build.
+the exact list is the `archive_entries` of the CI validation metadata for the build. The
+`onefile_binaries` manifest also records each checked binary\u2019s SHA-256 and size.
 
 ## Route: LGPLv3 §4(d)(0) - recombination
 
@@ -37,10 +38,18 @@ Corresponding Application Code in a form that lets the user relink/recombine:
 1. On a clean x64 Windows machine, follow only the shipped instructions and sources.
 2. Use a modified, interface-compatible `Qt6Core.dll` (visible change, built from the shipped Qt
    source) and rebuild the onefile.
-3. Run the new executable (`--ci-gui-smoke` offscreen and a normal start) and confirm the
-   modification is active; confirm with `tools/ci/verify_windows_bundle.py --machine x64
-   --onefile ...` that the archive contains the modified file (SHA-256 differs from the pinned
-   wheel's).
+3. Run the new executable (offscreen and normal start) and confirm the modification is active.
+   Use `Get-FileHash -Algorithm SHA256` on the modified Qt DLL, then use the exact archive-relative
+   path from `onefile_binaries` to verify its bytes in the rebuilt EXE. For example, from the
+   checkout root in PowerShell, substitute the actual digest and archive path:
+
+   ```powershell
+   python tools/ci/verify_windows_bundle.py --machine x64 --onefile dist/BusLink-Portable-x64.exe --artifact dist/BusLink-Portable-x64.exe --smoke --expect-library-sha256 'PySide6/Qt6Core.dll=REPLACE_WITH_SHA256' --json out/recombined-x64.json
+   ```
+
+   The verifier rejects a missing, ambiguous or mismatched entry; compare the recorded digest
+   with the original build as well. Hash matching is evidence of recombination, not proof of
+   ABI compatibility or of the complete licence obligations.
 4. Record the procedure, versions and hashes in the release record.
 
 This form is approved separately from the onedir forms; until the test has passed it stays

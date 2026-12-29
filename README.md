@@ -76,8 +76,9 @@ GitHub Actions build and test the host package (Ubuntu x64, Windows x64 and ARM6
 protocol core against the shared vectors, the firmware from source with image validation,
 and the Windows desktop bundles. Freshly built firmware images are uploaded as test
 artifacts only when a licence gate confirms the audited toolchain and linked runtime
-objects. Windows binaries are built and verified but not uploaded
-until LGPL-compliant bundles are approved; releases are manually dispatched candidates
+objects. Windows binaries are built and verified but not publicly uploaded until LGPL-compliant
+bundles are approved. The owner can create an unpublished portable test draft via **Build owner
+portable EXE** on protected main; releases are otherwise manually dispatched candidates
 bound to one commit. Details: [docs/ci.md](docs/ci.md). Installation:
 [docs/install.md](docs/install.md). Changes: [CHANGELOG.md](CHANGELOG.md).
 
